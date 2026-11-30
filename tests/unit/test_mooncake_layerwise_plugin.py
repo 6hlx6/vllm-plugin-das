@@ -36,9 +36,17 @@ _FUNCTIONS = {
     "pcp_sender_rank",
     "layerwise_pcp_rotate_enabled",
     "group_reqs_by_pcp_sender",
+    "_unpack_remote_pcp",
     "replicated_pcp_send_skipped",
     "_layerwise_send_limits",
     "_layerwise_decode_scheme_enabled",
+    "_layerwise_decode_late_remaining",
+    "_layerwise_decode_eager_wait",
+    "_layerwise_decode_step_ms",
+    "_layerwise_decode_slack_ms",
+    "_layerwise_layer_ms",
+    "_layerwise_full_graph_remaining",
+    "_validate_worker_topology",
 }
 
 _WORKER_METHODS = {
@@ -73,6 +81,7 @@ _CONNECTOR_METHODS = {
     "wait_for_layer_load",
     "layerwise_decode_blocks_graph",
     "wait_for_save",
+    "get_block_ids_with_load_errors",
 }
 
 _SCHEDULER_METHODS = {
@@ -147,6 +156,14 @@ class _CoreWorker:
 
     async def send_kv_to_decode(self, identity, sock, meta):
         raise AssertionError("core bulk path must not run in layerwise tests")
+
+    def process_pulling_result(self, response, pull_metas):
+        """Core 的计数路径：只扣 ok_reqs，并在归零时报完成。"""
+        for req_id in response.ok_reqs or []:
+            pull_meta = pull_metas[req_id]
+            pull_meta.pull_tasks_count -= 1
+            if pull_meta.pull_tasks_count == 0:
+                self.finished_recving_reqs.add(pull_meta.d_req_id)
 
 
 def _load():
@@ -264,6 +281,12 @@ class SwitchTest(unittest.TestCase):
         )
         self.assertTrue(runtime.mooncake_layerwise_enabled(config))
 
+    def test_decode_scheme_defaults_off(self):
+        self.assertFalse(runtime._layerwise_decode_scheme_enabled())
+        self.assertFalse(runtime._layerwise_decode_eager_wait())
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        self.assertTrue(runtime._layerwise_decode_scheme_enabled())
+
     def test_piecewise_only_when_layerwise_is_on(self):
         connector = runtime.MooncakeConnector()
         self.assertFalse(
@@ -274,6 +297,11 @@ class SwitchTest(unittest.TestCase):
         os.environ["VLLM_HCU_MOONCAKE_LAYERWISE"] = "1"
         self.assertTrue(connector.requires_piecewise_for_cudagraph({}))
         os.environ.pop("VLLM_HCU_MOONCAKE_LAYERWISE", None)
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        self.assertTrue(connector.requires_piecewise_for_cudagraph({}))
+        self.assertTrue(
+            connector.requires_piecewise_for_cudagraph({"layerwise": False})
+        )
 
 
 class SendLimitsTest(unittest.TestCase):
@@ -292,6 +320,50 @@ class SendLimitsTest(unittest.TestCase):
     def test_garbage_keeps_the_default(self):
         os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS"] = "abc"
         self.assertEqual(runtime._layerwise_send_limits(), (8, None))
+
+
+class DecodeEstimateTest(unittest.TestCase):
+    def tearDown(self):
+        for name in (
+            "VLLM_HCU_MOONCAKE_LAYERWISE_DECODE",
+            "VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS",
+            "VLLM_HCU_MOONCAKE_LAYERWISE_D_STEP_MS",
+            "VLLM_HCU_MOONCAKE_LAYERWISE_D_SLACK_MS",
+        ):
+            os.environ.pop(name, None)
+
+    def test_unset_step_time_waits_for_every_layer(self):
+        self.assertIsNone(runtime._layerwise_decode_step_ms())
+        self.assertEqual(runtime._layerwise_full_graph_remaining(78, 21.0), 0)
+
+    def test_step_time_admits_the_tail_that_fits(self):
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_STEP_MS"] = "118"
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_SLACK_MS"] = "50"
+        # (118 - 50) // 21 = 3
+        self.assertEqual(runtime._layerwise_full_graph_remaining(78, 21.0), 3)
+
+    def test_explicit_remaining_overrides(self):
+        self.assertIsNone(runtime._layerwise_decode_late_remaining(46))
+        self.assertEqual(runtime._layerwise_decode_late_remaining(0), 0)
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"] = "5"
+        self.assertEqual(runtime._layerwise_decode_late_remaining(46), 5)
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"] = "500"
+        self.assertEqual(runtime._layerwise_decode_late_remaining(46), 46)
+
+    def test_layer_pace_needs_a_full_step_of_samples(self):
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_STEP_MS"] = "349"
+        # 两批间隔 40ms，整体跨度短于一个 349ms 的 step：这是积压集中投递，
+        # 不能当作 Prefill 的节奏。
+        burst = {}
+        for batch, start in enumerate((0.0, 0.040)):
+            for offset in range(8):
+                burst[batch * 8 + offset] = start
+        self.assertIsNone(runtime._layerwise_layer_ms(burst))
+        arrived = {}
+        for batch, start in enumerate((0.0, 0.168, 0.336, 0.504)):
+            for offset in range(8):
+                arrived[batch * 8 + offset] = start
+        self.assertAlmostEqual(runtime._layerwise_layer_ms(arrived), 21.0, places=3)
 
 
 class PcpRotateTest(unittest.TestCase):
@@ -344,6 +416,33 @@ class PcpRotateTest(unittest.TestCase):
                 False, True, (owner + 1) % 16, 16, "xfer-a"
             )
         )
+
+    def test_old_bootstrap_tuple_keeps_rank_zero(self):
+        self.assertEqual(runtime._unpack_remote_pcp(None), (1, False))
+        self.assertEqual(runtime._unpack_remote_pcp((16, False)), (16, False))
+
+
+class TopologyTest(unittest.TestCase):
+    def test_sparse_replicated_pcp_ranks_are_accepted(self):
+        runtime._validate_worker_topology(
+            {0: {0: "a"}, 4: {0: "b"}, 8: {0: "c"}}, 4, False
+        )
+
+    def test_rotate_requires_contiguous_ranks(self):
+        runtime._validate_worker_topology(
+            {0: {0: "a"}, 1: {0: "b"}, 2: {0: "c"}, 3: {0: "d"}}, 4, True
+        )
+        with self.assertRaises(ValueError):
+            runtime._validate_worker_topology({0: {0: "a"}, 4: {0: "b"}}, 4, True)
+
+    def test_incomplete_rotate_topology_is_rejected(self):
+        with self.assertRaises(ValueError):
+            runtime._validate_worker_topology({0: {0: "a"}}, 4, True)
+
+    def test_pp_rank_sets_must_agree(self):
+        with self.assertRaises(ValueError):
+            runtime._validate_worker_topology({0: {0: "a"}, 1: {0: "b", 1: "c"}}, 1)
+
 
 class AllocTest(unittest.TestCase):
     def test_prompt_coverage_uses_the_longest_group(self):
@@ -413,6 +512,8 @@ class _Response:
         self.ok_reqs = kwargs.get("ok_reqs")
         self.err_reqs = kwargs.get("err_reqs")
         self.err_msg = kwargs.get("err_msg")
+        self.ready_layers = kwargs.get("ready_layers")
+        self.ready_reqs = kwargs.get("ready_reqs")
 
 
 class _Encoder:
@@ -538,6 +639,153 @@ class PublishLifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_wait_for_save_stays_a_noop(self):
         # save_kv_layer 只是排队；整份的 FINISH 由发送线程发。
         self.assertIsNone(self.connector.wait_for_save())
+
+
+class DecodeLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.addCleanup(
+            lambda: os.environ.pop("VLLM_HCU_MOONCAKE_LAYERWISE_DECODE", None)
+        )
+        self.addCleanup(
+            lambda: os.environ.pop("VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS", None)
+        )
+        self.addCleanup(
+            lambda: os.environ.pop("VLLM_HCU_MOONCAKE_LAYERWISE_D_STEP_MS", None)
+        )
+        worker = runtime.LayerwiseWorker()
+        worker.layerwise_enabled = False
+        worker.is_kv_producer = False
+        worker.is_kv_consumer = True
+        worker.registered_layer_indices = list(range(16))
+        worker.finished_recving_reqs = set()
+        worker._layerwise_recv_cv = threading.Condition()
+        worker._layerwise_recv = {}
+        worker._layerwise_recv_time = {}
+        worker._layerwise_decode_released = set()
+        worker._layerwise_recv_complete = set()
+        self.worker = worker
+
+    def _pull_metas(self):
+        return {
+            "decode-req": SimpleNamespace(
+                d_req_id="decode-req",
+                transfer_id="xfer",
+                pull_tasks_count=1,
+                local_block_ids=[[7, 8]],
+            )
+        }
+
+    async def test_layerwise_off_falls_back_to_the_core_counting_path(self):
+        # 不带 ready_layers 的 CONTINUE、以及整份 FINISH 都按 Core 的计数走。
+        pull_metas = self._pull_metas()
+        self.worker.process_pulling_result(
+            _Response(status=1, ok_reqs=["decode-req"]), pull_metas
+        )
+        self.assertEqual(pull_metas["decode-req"].pull_tasks_count, 0)
+        self.assertEqual(self.worker.finished_recving_reqs, {"decode-req"})
+        self.assertEqual(self.worker._layerwise_decode_released, set())
+
+    async def test_bulk_continue_keeps_the_core_completion_path(self):
+        # 逐层开关开着，但这一条 CONTINUE 带的是 ok_reqs（整份握手）。
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        pull_metas = self._pull_metas()
+        self.worker.process_pulling_result(
+            _Response(status=1, ok_reqs=["decode-req"]), pull_metas
+        )
+        self.assertEqual(pull_metas["decode-req"].pull_tasks_count, 0)
+        self.assertEqual(self.worker.finished_recving_reqs, {"decode-req"})
+        self.assertEqual(self.worker._layerwise_decode_released, set())
+
+    async def test_layerwise_continue_records_progress_without_completing(self):
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"] = "2"
+        pull_metas = self._pull_metas()
+        self.worker.process_pulling_result(
+            _Response(status=1, ready_layers=list(range(13)), ready_reqs=["decode-req"]),
+            pull_metas,
+        )
+        # 剩 3 层 > 放行阈值 2：还不到开始的时候。
+        self.assertEqual(self.worker._layerwise_decode_released, set())
+        self.assertEqual(pull_metas["decode-req"].pull_tasks_count, 1)
+        self.worker.process_pulling_result(
+            _Response(status=1, ready_layers=[13], ready_reqs=["decode-req"]),
+            pull_metas,
+        )
+        self.assertEqual(self.worker._layerwise_decode_released, {"decode-req"})
+        self.assertEqual(self.worker.finished_recving_reqs, {"decode-req"})
+
+    async def test_finish_after_early_release_does_not_report_twice(self):
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"] = "16"
+        pull_metas = self._pull_metas()
+        self.worker.process_pulling_result(
+            _Response(status=1, ready_layers=[0], ready_reqs=["decode-req"]),
+            pull_metas,
+        )
+        self.assertEqual(self.worker.finished_recving_reqs, {"decode-req"})
+        self.worker.finished_recving_reqs.clear()
+        self.worker.process_pulling_result(
+            _Response(status=0, ok_reqs=["decode-req"]), pull_metas
+        )
+        self.assertEqual(self.worker.finished_recving_reqs, set())
+
+    async def test_rejected_finish_completes_the_pull_as_a_load_error(self):
+        # 校验失败只有 err_reqs。两条路径都要结束等待，并把块记成加载失败。
+        for scheme in ("0", "1"):
+            with self.subTest(scheme=scheme):
+                os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = scheme
+                self.worker.finished_recving_reqs = set()
+                self.worker._load_error_blocks = set()
+                self.worker._layerwise_decode_released = set()
+                self.worker._layerwise_recv_complete = set()
+                pull_metas = self._pull_metas()
+                self.worker.process_pulling_result(
+                    _Response(
+                        status=0,
+                        err_reqs=["decode-req"],
+                        err_msg="rejected",
+                    ),
+                    pull_metas,
+                )
+                self.assertEqual(pull_metas["decode-req"].pull_tasks_count, 0)
+                self.assertEqual(self.worker.finished_recving_reqs, {"decode-req"})
+                self.assertEqual(self.worker.take_load_error_blocks(), {7, 8})
+                self.assertEqual(self.worker.take_load_error_blocks(), set())
+
+    async def test_wait_for_layer_load_returns_once_every_layer_arrived(self):
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"] = "16"
+        pull_metas = self._pull_metas()
+        self.worker.process_pulling_result(
+            _Response(status=1, ready_layers=[0, 1], ready_reqs=["decode-req"]),
+            pull_metas,
+        )
+        # 第 1 层已到：立刻返回。
+        self.worker.wait_for_layer_load("model.layers.1.self_attn")
+        # 第 5 层还没到：等它到达后放行。
+        threading.Timer(
+            0.05,
+            lambda: self.worker.process_pulling_result(
+                _Response(
+                    status=1, ready_layers=[5], ready_reqs=["decode-req"]
+                ),
+                self._pull_metas(),
+            ),
+        ).start()
+        self.worker.wait_for_layer_load("model.layers.5.self_attn")
+        self.assertIn(5, self.worker._layerwise_recv["decode-req"])
+
+    async def test_blocks_graph_question_follows_the_release(self):
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"] = "1"
+        os.environ["VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"] = "16"
+        self.worker.process_pulling_result(
+            _Response(status=1, ready_layers=[0], ready_reqs=["decode-req"]),
+            self._pull_metas(),
+        )
+        self.assertTrue(self.worker.layerwise_decode_blocks_graph(["decode-req"]))
+        self.assertFalse(self.worker.layerwise_decode_blocks_graph(["other"]))
+        self.worker._layerwise_recv_complete.add("decode-req")
+        self.assertFalse(self.worker.layerwise_decode_blocks_graph(["decode-req"]))
 
 
 class SchedulerTest(unittest.TestCase):

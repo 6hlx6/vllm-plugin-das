@@ -7,6 +7,7 @@
 
 Prefill 侧：每层 attention 写完就记一个 CUDA event，按 8 层一批 RDMA 发出。
 分块 prefill 只在块表覆盖整个 prompt 后才发；块表变化时整份重发一次。
+Decode 侧：尾层未到齐时按层等待，让第一个输出 token 与剩余层的传输重叠。
 PCP 轮转：显式 ``VLLM_HCU_MOONCAKE_LAYERWISE_PCP_ROTATE=1`` 时，按
 ``transfer_id`` 把请求分散到不同 PCP rank 的网卡发送；默认仍然只由 rank 0
 发送。``pcp_size==1`` 时拓扑与 Core 一致；``pcp_size>1`` 时 P 与 D 都要选
@@ -25,6 +26,7 @@ from typing import Any
 
 import torch
 from fastapi import HTTPException
+import msgspec
 
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
@@ -47,6 +49,10 @@ MODULE_PATH = "hcu_vllm_das.mooncake_layerwise"
 _LAYERWISE_SEND_GROUP = 8
 _LAYERWISE_MAX_LAYERS_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS"
 _LAYERWISE_DECODE_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_DECODE"
+_LAYERWISE_D_LATE_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_D_LATE_LAYERS"
+_LAYERWISE_D_STEP_MS_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_D_STEP_MS"
+_LAYERWISE_D_SLACK_MS_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_D_SLACK_MS"
+_LAYERWISE_D_EAGER_WAIT_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_D_EAGER_WAIT"
 # 默认关闭。只有显式设为 1 才按请求换 PCP 发送 rank。
 _LAYERWISE_PCP_ROTATE_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_PCP_ROTATE"
 
@@ -230,6 +236,15 @@ def group_reqs_by_pcp_sender(pull_metas: dict, pcp_size: int) -> dict[int, dict]
     return groups
 
 
+def _unpack_remote_pcp(info: tuple | None) -> tuple[int, bool]:
+    """兼容只记录了 pcp_size 的旧查询结果。"""
+    if not info:
+        return 1, False
+    if len(info) < 2:
+        return int(info[0]), False
+    return int(info[0]), bool(info[1])
+
+
 def replicated_pcp_send_skipped(
     dummy_sender: bool,
     rotate: bool,
@@ -286,6 +301,127 @@ def _layerwise_decode_scheme_enabled() -> bool:
     等待，后续 step 不受影响。未设置时保持整份等待。
     """
     return _flag_enabled(os.environ.get(_LAYERWISE_DECODE_ENV, ""))
+
+
+def _layerwise_decode_late_remaining(total: int) -> int | None:
+    """显式指定还剩多少层就放行；未设置返回 None。"""
+    if total <= 0:
+        return 0
+    raw = os.environ.get(_LAYERWISE_D_LATE_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        parsed = -1
+    if parsed >= 0:
+        return min(parsed, total)
+    logger.warning(
+        "%s=%r is not a non-negative integer; using the step-time estimate",
+        _LAYERWISE_D_LATE_ENV,
+        raw,
+    )
+    return None
+
+
+def _layerwise_decode_eager_wait() -> bool:
+    """旧入口：以前让等待的那一步整步 eager。
+
+    0.33 上逐层等待由 PIECEWISE/可打断图在层之间执行，不再需要整步 eager，
+    这个变量只为识别旧脚本而保留。
+    """
+    if _flag_enabled(os.environ.get(_LAYERWISE_D_EAGER_WAIT_ENV, "")):
+        logger.warning(
+            "%s is obsolete on vLLM 0.33: per-layer waits run between graph "
+            "pieces now. Remove it from the launch script.",
+            _LAYERWISE_D_EAGER_WAIT_ENV,
+        )
+        return True
+    return False
+
+
+def _layerwise_decode_step_ms() -> float | None:
+    """一个 decode token 的耗时；未设置表示不提前开始。"""
+    raw = os.environ.get(_LAYERWISE_D_STEP_MS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        parsed = 0.0
+    if parsed <= 0:
+        logger.warning(
+            "%s=%r is not a positive number; the FULL forward waits for every layer",
+            _LAYERWISE_D_STEP_MS_ENV,
+            raw,
+        )
+        return None
+    return parsed
+
+
+def _layerwise_decode_slack_ms() -> float:
+    """最后一层保留的 RDMA 余量，默认 50ms。"""
+    raw = os.environ.get(_LAYERWISE_D_SLACK_MS_ENV, "").strip()
+    if not raw:
+        return 50.0
+    try:
+        parsed = float(raw)
+    except ValueError:
+        parsed = -1.0
+    if parsed >= 0:
+        return parsed
+    logger.warning(
+        "%s=%r is not a non-negative number; using 50ms",
+        _LAYERWISE_D_SLACK_MS_ENV,
+        raw,
+    )
+    return 50.0
+
+
+def _layerwise_layer_ms(arrived: dict[int, float]) -> float | None:
+    """两批到达之间观测到的最慢单层耗时（毫秒）。
+
+    开头几批往往是积压数据的集中投递，不代表 Prefill 的节奏，所以要等到
+    首末两批之间至少跨过一个 step 才取样本。
+    """
+    if len(arrived) < 2:
+        return None
+    batches: dict[float, int] = {}
+    for ts in arrived.values():
+        batches[ts] = batches.get(ts, 0) + 1
+    ordered = sorted(batches.items())
+    if len(ordered) < 2:
+        return None
+    slowest = 0.0
+    for (t0, _), (t1, count) in zip(ordered, ordered[1:]):
+        if count <= 0 or t1 <= t0:
+            continue
+        slowest = max(slowest, (t1 - t0) * 1000.0 / count)
+    if slowest <= 0:
+        return None
+    step_ms = _layerwise_decode_step_ms()
+    if step_ms is not None:
+        span_ms = (ordered[-1][0] - ordered[0][0]) * 1000.0
+        if span_ms < step_ms:
+            return None
+    return slowest
+
+
+def _layerwise_full_graph_remaining(total: int, layer_ms: float | None) -> int:
+    """还能塞进一个 decode step 的层数。
+
+    只有在 step_ms - remaining * layer_ms 仍不小于余量时才放行。缺 step
+    时间或缺到达样本都等全部层到齐。
+    """
+    if total <= 0 or layer_ms is None or layer_ms <= 0:
+        return 0
+    step_ms = _layerwise_decode_step_ms()
+    if step_ms is None:
+        return 0
+    budget = step_ms - _layerwise_decode_slack_ms()
+    if budget <= 0:
+        return 0
+    return max(0, min(int(budget // layer_ms), total))
 
 
 class LayerwiseXferResponse(core.MooncakeXferResponse):
@@ -394,6 +530,63 @@ class HcuMooncakeBootstrapServer(mooncake_utils.MooncakeBootstrapServer):
         return self.workers
 
 
+def _validate_worker_topology(
+    worker_addr: dict[int, dict[int, str]],
+    pcp_size: int,
+    sender_rotate: bool = False,
+) -> None:
+    """在 Decode 扇出之前拒掉不完整的虚拟 TP/PP 拓扑。
+
+    普通复制 PCP 只注册 rank 0，因此虚拟 TP 号是
+    ``0, pcp_size, 2 * pcp_size, ...`` 的稀疏序列；按请求轮转时每个 PCP
+    rank 都可能发送，于是改用连续的 0..N-1。
+    """
+    if pcp_size <= 0:
+        raise ValueError(
+            f"Mooncake bootstrap pcp_size must be positive, got {pcp_size}"
+        )
+    virtual_ranks = sorted(int(rank) for rank in worker_addr)
+    if not virtual_ranks:
+        raise ValueError("Mooncake bootstrap registered no virtual TP workers")
+    if sender_rotate:
+        if virtual_ranks != list(range(len(virtual_ranks))):
+            raise ValueError(
+                "Mooncake bootstrap registered non-contiguous virtual TP ranks: "
+                f"{virtual_ranks}"
+            )
+        if len(virtual_ranks) % pcp_size:
+            raise ValueError(
+                "Mooncake bootstrap registered an incomplete PCP topology: "
+                f"workers={len(virtual_ranks)}, pcp_size={pcp_size}"
+            )
+    else:
+        if any(rank < 0 or rank % pcp_size for rank in virtual_ranks):
+            raise ValueError(
+                "Mooncake bootstrap registered invalid replicated-PCP ranks: "
+                f"{virtual_ranks} (pcp_size={pcp_size})"
+            )
+        expected = [index * pcp_size for index in range(len(virtual_ranks))]
+        if virtual_ranks != expected:
+            raise ValueError(
+                "Mooncake bootstrap registered non-contiguous replicated-PCP "
+                f"ranks: {virtual_ranks}"
+            )
+    pp_rank_sets = {
+        tuple(sorted(int(pp_rank) for pp_rank in pp_workers))
+        for pp_workers in worker_addr.values()
+    }
+    if len(pp_rank_sets) != 1:
+        raise ValueError(
+            "Mooncake bootstrap registered inconsistent PP rank sets: "
+            f"{sorted(pp_rank_sets)}"
+        )
+    pp_ranks = next(iter(pp_rank_sets), ())
+    if pp_ranks != tuple(range(len(pp_ranks))):
+        raise ValueError(
+            f"Mooncake bootstrap registered non-contiguous PP ranks: {pp_ranks}"
+        )
+
+
 def _should_launch_bootstrap_server(config) -> bool:
     """复制 PCP 只让 rank 0 起 bootstrap，其余 rank 只跑发送循环。"""
     if not core.should_launch_bootstrap_server(config):
@@ -460,6 +653,9 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             and self.pcp_rank != 0
         )
         self._remote_pcp_info: dict[Any, tuple[int, bool]] = {}
+        # Decode 侧要认得带逐层进度的响应。
+        self._xfer_resp_decoder = msgspec.msgpack.Decoder(LayerwiseXferResponse)
+
         self._layerwise_lock = threading.Lock()
         self._layerwise_epoch = 0
         self._layerwise_computed: dict[int, list[tuple[str, Any]]] = {}
@@ -471,6 +667,14 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
         self._layerwise_blocks_final: set[str] = set()
         # 已经通知过 proxy 的 transfer_id，避免每步重复回调。
         self._layerwise_notified: set[str] = set()
+        # Decode 侧逐层到达状态：接收线程写，forward 里等。
+        self._layerwise_recv_cv = threading.Condition()
+        self._layerwise_recv: dict[str, set[int]] = {}
+        self._layerwise_recv_time: dict[str, dict[int, float]] = {}
+        self._layerwise_decode_released: set[str] = set()
+        self._layerwise_recv_complete: set[str] = set()
+        # 握手失败的块。get_finished 仍要回报请求，同时把这些块交给调度器。
+        self._load_error_blocks: set[int] = set()
 
         if self.layerwise_enabled:
             logger.info(
@@ -483,6 +687,14 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                 "requests whose transfer_id hashes to this rank",
                 self.pcp_rank,
                 self.pcp_size,
+            )
+        if _layerwise_decode_scheme_enabled() and self.is_kv_consumer:
+            logger.info(
+                "Mooncake layerwise decode: start once the tail fits in one step, "
+                "wait per layer, step_ms=%s slack_ms=%s late_env=%s",
+                os.environ.get(_LAYERWISE_D_STEP_MS_ENV, ""),
+                _layerwise_decode_slack_ms(),
+                os.environ.get(_LAYERWISE_D_LATE_ENV, ""),
             )
 
     # ---------------------------------------------------------------- Prefill
@@ -1332,7 +1544,318 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                 )
                 raise exc
 
+    async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
+        import httpx
+
+        url = remote_bootstrap_addr + "/query"
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                data: dict = response.json()
+                for _, dp_entry in data.items():
+                    remote_engine_id = dp_entry["engine_id"]
+                    worker_addr = {
+                        int(tp_rank): {
+                            int(pp_rank): addr for pp_rank, addr in tp_entry.items()
+                        }
+                        for tp_rank, tp_entry in dp_entry["worker_addr"].items()
+                    }
+                    remote_pcp_size = int(dp_entry.get("pcp_size", 1) or 1)
+                    remote_rotate = bool(dp_entry.get("pcp_sender_rotate", False))
+                    num_virtual = len(worker_addr)
+                    _validate_worker_topology(
+                        worker_addr, remote_pcp_size, remote_rotate
+                    )
+                    self._remote_agents[remote_engine_id] = worker_addr
+                    self._remote_pcp_info[remote_engine_id] = (
+                        remote_pcp_size,
+                        remote_rotate,
+                    )
+                    self._tp_size[remote_engine_id] = (
+                        num_virtual // remote_pcp_size
+                        if remote_rotate
+                        else num_virtual
+                    )
+        except Exception as exc:
+            logger.error(
+                "Failed to connect to bootstrap server %s: %s",
+                remote_bootstrap_addr,
+                exc,
+            )
+        # 无论成败都要唤醒等待者，否则 Decode 会一直挂着。
+        self._pending_bootstrap_queries[remote_bootstrap_addr].set()
+        del self._pending_bootstrap_queries[remote_bootstrap_addr]
+
+    def receive_kv(self, remote_engine_id, pull_metas) -> None:
+        remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
+            self._tp_size[remote_engine_id]
+        )
+        remote_pcp_size, remote_rotate = _unpack_remote_pcp(
+            self._remote_pcp_info.get(remote_engine_id)
+        )
+        if remote_pcp_size > 1 and remote_rotate:
+            # 上一笔还占着 rank 0 时，这一笔改走另一张网卡。
+            for sender_rank, group in group_reqs_by_pcp_sender(
+                pull_metas, remote_pcp_size
+            ).items():
+                virtual_ranks = [
+                    tp_rank * remote_pcp_size + sender_rank
+                    for tp_rank in remote_tp_ranks
+                ]
+                _dispatch_receive(
+                    self,
+                    remote_engine_id,
+                    group,
+                    virtual_ranks,
+                    remote_pcp_size,
+                    remote_rotate,
+                )
+            return
+        if remote_pcp_size > 1:
+            virtual_ranks = [
+                tp_rank * remote_pcp_size for tp_rank in remote_tp_ranks
+            ]
+        else:
+            virtual_ranks = remote_tp_ranks
+        _dispatch_receive(
+            self,
+            remote_engine_id,
+            pull_metas,
+            virtual_ranks,
+            remote_pcp_size,
+            remote_rotate,
+        )
+
     # ---------------------------------------------------------------- Decode
+
+    def _note_layerwise_decode_progress(self, response, pull_metas) -> None:
+        """记录已到达的层，剩下的层少到能塞进一个 step 就放行。"""
+        if not _layerwise_decode_scheme_enabled() or not self.is_kv_consumer:
+            return
+        layers = getattr(response, "ready_layers", None) or []
+        if not layers:
+            return
+        cv = getattr(self, "_layerwise_recv_cv", None)
+        if cv is None:
+            return
+        # ready_reqs 指出这一批属于哪些请求；缺省表示旧报文，整条握手都算。
+        ready_reqs = getattr(response, "ready_reqs", None)
+        if ready_reqs:
+            wanted = set(ready_reqs)
+            targets = [
+                meta for meta in pull_metas.values() if meta.d_req_id in wanted
+            ]
+            if not targets:
+                return
+        else:
+            targets = list(pull_metas.values())
+        expected = {
+            int(index)
+            for index in (getattr(self, "registered_layer_indices", None) or [])
+        }
+        with cv:
+            for pull_meta in targets:
+                req_id = pull_meta.d_req_id
+                if req_id in self._layerwise_recv_complete:
+                    continue
+                got = self._layerwise_recv.setdefault(req_id, set())
+                got.update(int(layer) for layer in layers)
+                times = self._layerwise_recv_time.setdefault(req_id, {})
+                now = time.monotonic()
+                for layer in layers:
+                    times.setdefault(int(layer), now)
+                if not expected or req_id in self._layerwise_decode_released:
+                    continue
+                remaining = len(expected - got)
+                explicit = _layerwise_decode_late_remaining(len(expected))
+                layer_ms = None
+                if explicit is None:
+                    layer_ms = _layerwise_layer_ms(times)
+                    late = _layerwise_full_graph_remaining(len(expected), layer_ms)
+                else:
+                    late = explicit
+                if remaining <= late:
+                    self._layerwise_decode_released.add(req_id)
+                    self.finished_recving_reqs.add(req_id)
+                    logger.info(
+                        "Mooncake layerwise decode release req_id=%s received=%s "
+                        "total=%s remaining=%s late=%s layer_ms=%s",
+                        req_id,
+                        len(expected & got),
+                        len(expected),
+                        remaining,
+                        late,
+                        layer_ms,
+                    )
+            cv.notify_all()
+
+    def _layerwise_decode_take_finish(self, d_req_id) -> bool:
+        """FINISH 到达时，调度器是否还需要一次完成回报。"""
+        if not _layerwise_decode_scheme_enabled():
+            return True
+        cv = getattr(self, "_layerwise_recv_cv", None)
+        if cv is None:
+            return True
+        with cv:
+            already = d_req_id in self._layerwise_decode_released
+            self._layerwise_recv_complete.add(d_req_id)
+            self._layerwise_decode_released.discard(d_req_id)
+            self._layerwise_recv.pop(d_req_id, None)
+            self._layerwise_recv_time.pop(d_req_id, None)
+            cv.notify_all()
+            return not already
+
+    def _record_failed_pulls(self, response, pull_metas) -> None:
+        """把 err_reqs 的拉取计数减掉，并记下失败的块。
+
+        Core 只记录错误、不减计数，校验失败会一直等到超时。这里在成功路径
+        之外把失败请求结掉：归零后仍放进 finished_recving，调度器再根据
+        get_block_ids_with_load_errors 失败或重算，不会当成 KV 已经到齐。
+        """
+        err_reqs = list(getattr(response, "err_reqs", None) or [])
+        if not err_reqs:
+            return
+        logger.error(
+            "pulling kv_caches for %s failed: %s",
+            err_reqs,
+            getattr(response, "err_msg", None),
+        )
+        blocks = getattr(self, "_load_error_blocks", None)
+        if blocks is None:
+            blocks = set()
+            self._load_error_blocks = blocks
+        already_ok = set(getattr(response, "ok_reqs", None) or [])
+        for req_id in err_reqs:
+            if req_id in already_ok:
+                continue
+            pull_meta = pull_metas.get(req_id)
+            if pull_meta is None:
+                continue
+            pull_meta.pull_tasks_count -= 1
+            for group in getattr(pull_meta, "local_block_ids", None) or []:
+                blocks.update(int(block_id) for block_id in group)
+            if pull_meta.pull_tasks_count <= 0 and self._layerwise_decode_take_finish(
+                pull_meta.d_req_id
+            ):
+                self.finished_recving_reqs.add(pull_meta.d_req_id)
+
+    def take_load_error_blocks(self) -> set[int]:
+        """取出并清空本步要上报的加载失败块。"""
+        blocks = getattr(self, "_load_error_blocks", None)
+        self._load_error_blocks = set()
+        return set(blocks or ())
+
+    def process_pulling_result(self, response, pull_metas) -> None:
+        # 逐层放行只在 Decode 侧开关打开时生效。成功的 ok_reqs 计数与 Core
+        # 一致；err_reqs 在两条路径上都会结掉，避免校验失败挂到超时。
+        if not _layerwise_decode_scheme_enabled():
+            super().process_pulling_result(response, pull_metas)
+            self._record_failed_pulls(response, pull_metas)
+            return
+        # 批量握手也用 CONTINUE，但带的是 ok_reqs；只有逐层批次带 ready_layers。
+        if (
+            response.status == core.MooncakeXferResponseStatus.CONTINUE
+            and getattr(response, "ready_layers", None)
+        ):
+            self._note_layerwise_decode_progress(response, pull_metas)
+            return
+        ok_reqs = response.ok_reqs or []
+        for req_id in ok_reqs:
+            pull_meta = pull_metas[req_id]
+            pull_meta.pull_tasks_count -= 1
+            if pull_meta.pull_tasks_count == 0:
+                # 提前放行过的请求不再重复回报一次完成。
+                if self._layerwise_decode_take_finish(pull_meta.d_req_id):
+                    self.finished_recving_reqs.add(pull_meta.d_req_id)
+        if ok_reqs:
+            logger.debug("pulling kv_caches for %s finished", ok_reqs)
+        self._record_failed_pulls(response, pull_metas)
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        """这一层到达之前阻塞；只有提前放行的请求才需要等。"""
+        if not _layerwise_decode_scheme_enabled() or not self.is_kv_consumer:
+            return
+        cv = getattr(self, "_layerwise_recv_cv", None)
+        if cv is None:
+            return
+        try:
+            index = extract_layer_index(layer_name)
+        except Exception:
+            return
+        timeout = float(envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT or 300)
+        deadline = time.monotonic() + timeout
+        with cv:
+            while True:
+                pending = [
+                    req_id
+                    for req_id in self._layerwise_decode_released
+                    if req_id not in self._layerwise_recv_complete
+                    and index not in self._layerwise_recv.get(req_id, set())
+                ]
+                if not pending:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Mooncake layerwise decode timed out waiting for "
+                        f"layer {index}, reqs={pending}"
+                    )
+                cv.wait(timeout=remaining)
+
+    def layerwise_decode_blocks_graph(self, req_ids) -> bool:
+        """这一步是否还有请求在等逐层 KV。"""
+        if not _layerwise_decode_scheme_enabled() or not self.is_kv_consumer:
+            return False
+        cv = getattr(self, "_layerwise_recv_cv", None)
+        if cv is None:
+            return False
+        with cv:
+            for req_id in req_ids:
+                if (
+                    req_id in self._layerwise_decode_released
+                    and req_id not in self._layerwise_recv_complete
+                ):
+                    return True
+        return False
+
+
+def _dispatch_receive(
+    worker,
+    remote_engine_id,
+    pull_metas,
+    virtual_ranks,
+    remote_pcp_size,
+    remote_rotate,
+) -> None:
+    """把这一组请求交给已经选定的 Prefill worker。"""
+    worker_addrs: list[str] = []
+    selected_remote_pp: dict[int, list[int]] = {}
+    for remote_tp_rank in virtual_ranks:
+        pp_to_addr = worker._remote_agents[remote_engine_id][remote_tp_rank]
+        if worker.pp_size == len(pp_to_addr) and worker.pp_rank in pp_to_addr:
+            pp_ranks = [worker.pp_rank]
+        else:
+            pp_ranks = sorted(pp_to_addr)
+        selected_remote_pp[remote_tp_rank] = pp_ranks
+        worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
+    count = len(worker_addrs)
+    logger.debug(
+        "Receiving layerwise Mooncake KV for engine %s from virtual TP ranks %s "
+        "(pcp_size=%d, rotate=%s) and PP ranks %s",
+        remote_engine_id,
+        virtual_ranks,
+        remote_pcp_size,
+        remote_rotate,
+        selected_remote_pp,
+    )
+    for pull_meta in pull_metas.values():
+        pull_meta.pull_tasks_count = count
+    for worker_addr in worker_addrs:
+        asyncio.create_task(
+            worker.receive_kv_from_single_worker(worker_addr, pull_metas)
+        )
+
 
 class LayerwiseScheduler(core.MooncakeConnectorScheduler):
     """记录分配时的块表，让 Prefill 在算的过程中就开始发。"""
@@ -1428,13 +1951,18 @@ class MooncakeConnector(core.MooncakeConnector):
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """逐层回调是 Python 同步点，必须留在图外执行。
 
-        Prefill 的 ``save_kv_layer`` 是 Python 同步点，必须留在图外执行；
-        打开逐层时要求 PIECEWISE，关闭时返回 False。
+        Prefill 与 Decode 都可能在图之间调用 ``save_kv_layer`` /
+        ``wait_for_layer_load``。打开逐层，或设置了 Decode 逐层环境变量时，
+        要求 PIECEWISE。两者都没开时返回 False。
         """
         extra = extra_config or {}
         if "layerwise" in extra:
-            return _flag_enabled(extra.get("layerwise"))
-        return _flag_enabled(os.environ.get("VLLM_HCU_MOONCAKE_LAYERWISE", ""))
+            layerwise_on = _flag_enabled(extra.get("layerwise"))
+        else:
+            layerwise_on = _flag_enabled(
+                os.environ.get("VLLM_HCU_MOONCAKE_LAYERWISE", "")
+            )
+        return layerwise_on or _layerwise_decode_scheme_enabled()
 
     def bind_connector_metadata(self, connector_metadata) -> None:
         """每次 forward 前初始化逐层状态；关闭时只走 Core 的绑定。"""
@@ -1450,9 +1978,28 @@ class MooncakeConnector(core.MooncakeConnector):
             return
         worker.notify_layer_computed(layer_name)
 
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        """逐层开关关闭时立即返回，与 Core 一致。"""
+        worker = self.connector_worker
+        if worker is None:
+            return
+        wait = getattr(worker, "wait_for_layer_load", None)
+        if wait is not None:
+            wait(layer_name)
+
     def wait_for_save(self):
         """FINISH 由发送线程在最后一条批次之后发，这里不用等。"""
         return None
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """握手失败的块。与 finished_recving 同一拍交给调度器。"""
+        worker = self.connector_worker
+        if worker is None:
+            return set()
+        take = getattr(worker, "take_load_error_blocks", None)
+        if take is None:
+            return set()
+        return take()
 
     def layerwise_decode_blocks_graph(self, req_ids) -> bool:
         worker = self.connector_worker
@@ -1471,10 +2018,17 @@ __all__ = [
     "MooncakeConnector",
     "_alloc_covers_prompt",
     "_apply_alloc_to_layerwise_sessions",
+    "_layerwise_decode_eager_wait",
+    "_layerwise_decode_late_remaining",
     "_layerwise_decode_scheme_enabled",
+    "_layerwise_decode_slack_ms",
+    "_layerwise_decode_step_ms",
+    "_layerwise_full_graph_remaining",
+    "_layerwise_layer_ms",
     "_layerwise_send_limits",
     "_layerwise_notify_url",
     "_post_layerwise_notify",
+    "_unpack_remote_pcp",
     "group_reqs_by_pcp_sender",
     "layerwise_pcp_rotate_enabled",
     "mooncake_layerwise_enabled",

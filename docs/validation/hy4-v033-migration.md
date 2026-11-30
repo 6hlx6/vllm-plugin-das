@@ -365,16 +365,21 @@ remain required before this connector can be accepted.
 
 Prefill 侧每层 attention 写完记一个 CUDA event，攒够 8 层（可用
 `VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS` 下调）就提交一批 RDMA。分块
-prefill 只在块表覆盖整个 prompt 后才发；块表变化时整份重发一次。
+prefill 只在块表覆盖整个 prompt 后才发；块表变化时整份重发一次。Decode 侧
+需要两个进程都设 `VLLM_HCU_MOONCAKE_LAYERWISE_DECODE=1`，此时第一个输出
+token 可以在尾层还在传输时开始，`VLLM_HCU_MOONCAKE_LAYERWISE_D_STEP_MS`
+给出一个 decode step 的耗时、`..._D_SLACK_MS` 保留余量（默认 50ms）。
 普通复制 PCP 只有 rank 0 发送；显式
 `VLLM_HCU_MOONCAKE_LAYERWISE_PCP_ROTATE=1` 才按 `transfer_id` 把请求分到
 不同 PCP rank 的网卡，默认关闭。`pcp_size==1` 时注册拓扑与 Core 一致，可以
 和 Core 自带的 Mooncake 互通。`pcp_size>1` 时无论是否轮转，P 与 D 都要选
 本模块：注册的是虚拟 rank，Core 的 Decode 会把它们当成普通 TP rank。
 
-逐层回调是 Python 同步点，必须留在图外。打开逐层时连接器要求 PIECEWISE，
+逐层回调是 Python 同步点，必须留在图外。打开逐层，或设置了
+`VLLM_HCU_MOONCAKE_LAYERWISE_DECODE=1`，连接器都要求 PIECEWISE；两个都
 没开时不改变 CUDA graph。V2 runner 使用 PIECEWISE 时还要
-`VLLM_USE_BREAKABLE_CUDAGRAPH=1`，否则捕获图会直接失败。
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1`，否则捕获图会直接失败。只开 Decode
+环境变量、不打开逐层开关时，按层等待同样需要这张可打断的图。
 
 ### PCP MTP decisions
 
