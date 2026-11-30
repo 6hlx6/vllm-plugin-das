@@ -348,6 +348,34 @@ GPU transfer is instantiated in these tests.
 Actual PCP16→DP16 transport, cancellation under load and full PD HumanEval
 remain required before this connector can be accepted.
 
+### Layerwise Mooncake KV
+
+逐层发送的实现在插件包里，不在 `vllm_hcu` 里。vLLM 0.33 只接受
+`adapter_extension` 打出的 `hcu-vllm-das-plugin`，根目录的 `vllm_hcu` 构建
+已在 0.33 上禁用，因此逐层逻辑随插件发布，并用同一套外部模块路径选中：
+
+```json
+{"kv_connector":"MooncakeConnector","kv_connector_module_path":"hcu_vllm_das.mooncake_layerwise","kv_connector_extra_config":{"layerwise":true},"kv_role":"kv_producer"}
+```
+
+同样保留原始连接器名，Core 的配置兼容检查照旧认得；未设置
+`kv_connector_module_path` 时走 Core 原生连接器，本模块不会被导入。
+`kv_connector_extra_config.layerwise` 缺省时读
+`VLLM_HCU_MOONCAKE_LAYERWISE`，两者都没设就是关闭，行为与未选本模块一致。
+
+Prefill 侧每层 attention 写完记一个 CUDA event，攒够 8 层（可用
+`VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS` 下调）就提交一批 RDMA。分块
+prefill 只在块表覆盖整个 prompt 后才发；块表变化时整份重发一次。
+普通复制 PCP 只有 rank 0 发送；显式
+`VLLM_HCU_MOONCAKE_LAYERWISE_PCP_ROTATE=1` 才按 `transfer_id` 把请求分到
+不同 PCP rank 的网卡，默认关闭。`pcp_size==1` 时注册拓扑与 Core 一致，可以
+和 Core 自带的 Mooncake 互通。`pcp_size>1` 时无论是否轮转，P 与 D 都要选
+本模块：注册的是虚拟 rank，Core 的 Decode 会把它们当成普通 TP rank。
+
+逐层回调是 Python 同步点，必须留在图外。打开逐层时连接器要求 PIECEWISE，
+没开时不改变 CUDA graph。V2 runner 使用 PIECEWISE 时还要
+`VLLM_USE_BREAKABLE_CUDAGRAPH=1`，否则捕获图会直接失败。
+
 ### PCP MTP decisions
 
 A subsequent read-only PCP16 trace found different draft IDs at proposal4:
