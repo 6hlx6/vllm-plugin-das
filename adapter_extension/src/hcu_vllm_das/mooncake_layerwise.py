@@ -6,7 +6,7 @@
 那条路径都不受影响：没有选中本模块时，这里的类不会被构造，Core 一行未改。
 
 Prefill 侧：每层 attention 写完就记一个 CUDA event，按 8 层一批 RDMA 发出。
-分块 prefill 只在块表覆盖整个 prompt 后才发；块表变化时整份重发一次。
+分块 prefill 只发送计算覆盖整个 prompt 的最后一轮。
 Decode 侧：尾层未到齐时按层等待，让第一个输出 token 与剩余层的传输重叠。
 PCP 轮转：显式 ``VLLM_HCU_MOONCAKE_LAYERWISE_PCP_ROTATE=1`` 时，按
 ``transfer_id`` 把请求分散到不同 PCP rank 的网卡发送；默认仍然只由 rank 0
@@ -55,6 +55,8 @@ _LAYERWISE_D_SLACK_MS_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_D_SLACK_MS"
 _LAYERWISE_D_EAGER_WAIT_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_D_EAGER_WAIT"
 # 默认关闭。只有显式设为 1 才按请求换 PCP 发送 rank。
 _LAYERWISE_PCP_ROTATE_ENV = "VLLM_HCU_MOONCAKE_LAYERWISE_PCP_ROTATE"
+# 记在 PullReqMeta 上：这一笔已经按失败结过账，别再结第二次。
+_LAYERWISE_FAILED_ATTR = "_hcu_layerwise_pull_failed"
 
 
 def _flag_enabled(value: Any) -> bool:
@@ -126,22 +128,6 @@ def _layerwise_notify_url(params: dict[str, Any] | None) -> str:
     return str(params.get("layerwise_notify_url") or "")
 
 
-def _alloc_covers_prompt(
-    block_ids: list[list[int]] | tuple[list[int], ...],
-    block_size: int,
-    prompt_tokens: int,
-) -> bool:
-    """最长的那一组块表是否覆盖了整个 prompt。
-
-    分块 prefill 会让块表逐块变长，较早的一块不是 decode 要读的 KV。
-    sliding-window 组的块更少，所以用最长的一组判断。
-    """
-    if prompt_tokens <= 0 or block_size <= 0 or not block_ids:
-        return False
-    longest = max((len(group) for group in block_ids), default=0)
-    return longest * block_size >= prompt_tokens
-
-
 def _apply_alloc_to_layerwise_sessions(
     sessions: dict[Any, dict],
     alloc_blocks: dict[str, tuple[int, list[list[int]], str]],
@@ -149,8 +135,7 @@ def _apply_alloc_to_layerwise_sessions(
 ) -> bool:
     """把手握前就已分配的块表补进会话。
 
-    只有覆盖整个 prompt 的块表才会替换现有块表；部分块表保持原样，
-    避免把正在发送的批次改写到一半。
+    只有最后一轮计算的块表和回调 epoch 才会替换现有状态。
     """
     final_ids = {str(item) for item in (final_transfer_ids or ())}
     updated = False
@@ -168,21 +153,20 @@ def _apply_alloc_to_layerwise_sessions(
             session["blocks_final"] = True
         current = session.get("block_ids")
         if current:
-            if is_final and block_ids != current:
+            if is_final and (
+                block_ids != current or session.get("epoch") != epoch
+            ):
                 session["epoch"] = epoch
                 session["block_ids"] = block_ids
                 if p_req_id:
                     session["p_req_id"] = p_req_id
                 # 已经排队的层用的是旧块表，必须在新块表下重发一遍，
                 # 再让 decode 去读。
-                if session.get("sent_layers"):
-                    session["sent_layers"] = set()
-                    session["sent_with_blocks"] = None
-                    session["full_resent"] = False
-                    pending = session.get("pending_events")
-                    if isinstance(pending, dict):
-                        pending.clear()
-                    session["computed_cursor"] = 0
+                session["sent_layers"] = set()
+                session["sent_with_blocks"] = None
+                session["full_resent"] = False
+                session.get("pending_events", {}).clear()
+                session["computed_cursor"] = 0
                 updated = True
             continue
         session["epoch"] = epoch
@@ -200,8 +184,18 @@ def _record_kv_ready_event():
         event.record()
         return event
     except Exception:
-        logger.debug("Mooncake layerwise event record failed", exc_info=True)
-        return None
+        # Sending without a fence would expose unfinished GPU writes.
+        logger.exception("Mooncake layerwise event record failed")
+        raise
+
+
+class SourcePullMetas(dict):
+    """One native receive coroutine's view of shared request counters."""
+
+    def __init__(self, pull_metas, source):
+        super().__init__(pull_metas)
+        self.source = source
+        self.completed = set()
 
 
 def pcp_sender_rank(transfer_id: str, pcp_size: int) -> int:
@@ -671,8 +665,19 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
         self._layerwise_recv_cv = threading.Condition()
         self._layerwise_recv: dict[str, set[int]] = {}
         self._layerwise_recv_time: dict[str, dict[int, float]] = {}
+        self._layerwise_recv_sources: dict[str, dict[int, set[str]]] = {}
+        self._layerwise_recv_required: dict[str, int] = {}
+        self._layerwise_active_pulls: dict[str, Any] = {}
+        self._layerwise_recv_lifetimes: set[str] = set()
+        self._layerwise_retired_recvs: set[str] = set()
+        # D cleanup ACKs use the send channel, separately from receive-ready.
+        self._layerwise_drained_recvs: set[str] = set()
+        self._layerwise_failed_recvs: dict[str, set[int]] = {}
+        self._layerwise_failed_after_release: set[str] = set()
+        self._layerwise_forward_req_ids: set[str] | None = None
         self._layerwise_decode_released: set[str] = set()
-        self._layerwise_recv_complete: set[str] = set()
+        # 注册后的本地层号，升序。按层等待靠它找"下一层"。
+        self._layerwise_wait_order: list[int] = []
         # 握手失败的块。get_finished 仍要回报请求，同时把这些块交给调度器。
         self._load_error_blocks: set[int] = set()
 
@@ -698,6 +703,58 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             )
 
     # ---------------------------------------------------------------- Prefill
+
+    def register_kv_caches(self, kv_caches) -> None:
+        super().register_kv_caches(kv_caches)
+        if not (self.is_kv_consumer and _layerwise_decode_scheme_enabled()):
+            return
+        # 按层等待由原生的逐层 attention 钩子执行，而同一层的 DSA indexer 在
+        # 它之前就读缓存。所以每个等待点多等一层，层号顺序在这里定下来。
+        self._layerwise_wait_order = sorted(
+            {int(index) for index in (self.registered_layer_indices or ())}
+        )
+        logger.info(
+            "Mooncake layerwise decode waits one layer ahead over layers %s",
+            self._layerwise_wait_order,
+        )
+
+    def _cleanup_layerwise_transfer(self, transfer_id) -> None:
+        with self._layerwise_lock:
+            self._layerwise_alloc_blocks.pop(transfer_id, None)
+            self._layerwise_final_blocks.pop(transfer_id, None)
+            self._layerwise_blocks_final.discard(transfer_id)
+            self._layerwise_notified.discard(transfer_id)
+
+    def _finish_layerwise_send(self, send_meta) -> None:
+        # A timeout can precede Prefill completion. Never release running P KV.
+        if (
+            send_meta.ready.is_set()
+            and send_meta.p_req_id
+            and not getattr(send_meta, "cancelled", False)
+            and not send_meta.sending
+            and send_meta.need_send > 0
+            and send_meta.sent >= send_meta.need_send
+            and self.reqs_need_send.get(send_meta.transfer_id) is send_meta
+        ):
+            self.reqs_need_send.pop(send_meta.transfer_id)
+            self.finished_sending_reqs.add(send_meta.p_req_id)
+            self._cleanup_layerwise_transfer(send_meta.transfer_id)
+
+    async def _close_layerwise_sessions(self, sessions) -> None:
+        # Serialize with descriptor construction, then drain outside the lock.
+        # Once closed, even already queued flush callbacks cannot add writes.
+        async with self._layerwise_flush_lock:
+            for session in sessions:
+                session["closed"] = True
+                key = self._layerwise_session_key(
+                    session["send_meta"].transfer_id, session["meta"]
+                )
+                with self._layerwise_lock:
+                    if self._layerwise_sessions.get(key) is session:
+                        self._layerwise_sessions.pop(key)
+        futures = [future for session in sessions for future in session["futures"]]
+        if futures:
+            await asyncio.shield(asyncio.gather(*futures, return_exceptions=True))
 
     def _is_canonical_pcp_kv_replica(self) -> bool:
         """这个 rank 是否持有可发送的 PCP KV 副本。"""
@@ -868,6 +925,7 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             "full_resent": False,
             "blocks_final": str(send_meta.transfer_id)
             in getattr(self, "_layerwise_blocks_final", set()),
+            "closed": False,
         }
         with self._layerwise_lock:
             self._layerwise_sessions[key] = session
@@ -888,6 +946,8 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
     async def _flush_one_layerwise_session(
         self, session: dict, computed: dict[int, list], finals: dict[str, list]
     ) -> None:
+        if session.get("closed") or getattr(session["send_meta"], "cancelled", False):
+            return
         transfer_id = session["send_meta"].transfer_id
         final_blocks = finals.get(transfer_id)
         with self._layerwise_lock:
@@ -895,8 +955,7 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                 session["final_blocks"] = final_blocks
                 session["prefill_done"] = True
                 session["blocks_final"] = True
-            # 部分分块不是 decode 要读的 KV：块表覆盖 prompt 或 prefill 交上
-            # 最终块表之前，回调先留着。
+            # 只发计算覆盖 prompt 的最后一轮，不能按块表容量判断。
             if not session.get("blocks_final"):
                 return
         if not session["block_ids"] and session.get("final_blocks"):
@@ -1086,10 +1145,7 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
     ) -> int:
         """等 event、提交一批异步 RDMA，再等它完成。"""
         if event is not None:
-            try:
-                event.synchronize()
-            except Exception:
-                logger.exception("Mooncake layerwise event synchronize failed")
+            event.synchronize()
         if not src_ptrs:
             return 0
         return self._send_blocks_async(remote_session, src_ptrs, dst_ptrs, lengths)
@@ -1169,7 +1225,11 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                 progressed = True
                 for future in fresh:
                     session_seen.add(id(future))
-                    ret_value = await asyncio.wrap_future(future)
+                    try:
+                        ret_value = await asyncio.shield(future)
+                    except Exception as exc:
+                        session["errors"].append(f"layerwise transfer failed: {exc}")
+                        continue
                     if ret_value != 0:
                         session["errors"].append(
                             f"Mooncake transfer engine returned {ret_value}"
@@ -1190,7 +1250,9 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                             try:
                                 # 部分块表永远不置 blocks_final，Decode 不会
                                 # 在缺后续分块时开始读。
-                                if not session.get("blocks_final"):
+                                if session.get("closed") or not session.get(
+                                    "blocks_final"
+                                ):
                                     continue
                                 req_id = session.get("d_req_id")
                                 await self._notify_decode_layers_ready(
@@ -1238,96 +1300,85 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
     async def _send_kv_layerwise(
         self, identity: bytes, sock, meta, pending_reqs, local_regions, remote_regions
     ) -> None:
-        """所有层批次都完成之后只发一条 FINISH。"""
+        """Close and drain every destination before acknowledging its lifetime."""
+        sessions = []
         for d_req_id, send_meta in pending_reqs.items():
+            if not send_meta.need_send:
+                self.resolve_need_send(
+                    send_meta,
+                    self.transfer_topo.handshake_target_ranks(meta.remote_tp_size),
+                )
             self._register_layerwise_session(
                 d_req_id, send_meta, meta, local_regions, remote_regions
             )
-        await self._layerwise_flush()
-
-        sessions = []
-        for _d_req_id, send_meta in pending_reqs.items():
             key = self._layerwise_session_key(send_meta.transfer_id, meta)
-            session = self._layerwise_sessions.get(key)
-            if session is not None:
-                sessions.append(session)
-        # ready 只在 prefill 结束时置位，所以 CONTINUE 不能等它。
+            sessions.append(self._layerwise_sessions[key])
+            # Core's expiry scan must see in-flight work throughout the send,
+            # including time spent waiting for GPU events and executor slots.
+            send_meta.sending += 1
         stop_continue = asyncio.Event()
         drain_task = asyncio.create_task(
             self._drain_layerwise_continues(sessions, identity, sock, stop_continue)
         )
-        wait_tasks = [
-            asyncio.create_task(self._wait_layerwise_ready(d_req_id, send_meta))
-            for d_req_id, send_meta in pending_reqs.items()
-        ]
+        wait_tasks = {
+            asyncio.create_task(self._wait_layerwise_ready(req_id, send_meta)): req_id
+            for req_id, send_meta in pending_reqs.items()
+        }
         err_reqs: list = []
         err_msg: str | None = None
-        ready_reqs: list = []
-        while wait_tasks:
-            done, pending = await asyncio.wait(
-                wait_tasks,
-                timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                for task in wait_tasks:
-                    task.cancel()
-                err_reqs = list(pending_reqs)
-                err_msg = "Timeout waiting for P side ready."
-                ready_reqs = []
-                break
-            wait_tasks = list(pending)
-            for task in done:
-                d_req_id, send_meta = task.result()
-                still_tracked = send_meta.transfer_id in self.reqs_need_send
-                if not still_tracked and not send_meta.ready.is_set():
-                    err_reqs.append(d_req_id)
-                    continue
-                ready_reqs.append((d_req_id, send_meta))
-        await self._layerwise_flush()
-        stop_continue.set()
-        for session in sessions:
-            wake = session.get("future_wake")
-            if wake is not None:
-                wake.set()
-        await drain_task
+        ready_reqs = set()
+        try:
+            await self._layerwise_flush()
+            while wait_tasks:
+                done, _ = await asyncio.wait(
+                    wait_tasks,
+                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    err_reqs.extend(wait_tasks.values())
+                    err_msg = "Timeout waiting for P side ready."
+                    await self._close_layerwise_sessions(
+                        [s for s in sessions if s["d_req_id"] in err_reqs]
+                    )
+                    break
+                for task in done:
+                    wait_tasks.pop(task)
+                    req_id, send_meta = task.result()
+                    if getattr(send_meta, "cancelled", False):
+                        err_reqs.append(req_id)
+                    else:
+                        ready_reqs.add(req_id)
+            await self._layerwise_flush()
+            stop_continue.set()
+            await drain_task
+        except Exception as exc:
+            logger.exception("Mooncake layerwise send failed")
+            err_reqs = list(pending_reqs)
+            err_msg = str(exc)
+        finally:
+            for task in wait_tasks:
+                task.cancel()
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+            stop_continue.set()
+            await self._close_layerwise_sessions(sessions)
+            await asyncio.gather(drain_task, return_exceptions=True)
+            for session in sessions:
+                send_meta = session["send_meta"]
+                send_meta.sent += 1
+                send_meta.sending -= 1
+                self._finish_layerwise_send(send_meta)
+                if not send_meta.p_req_id and not send_meta.sending:
+                    with self._layerwise_lock:
+                        allocated = send_meta.transfer_id in self._layerwise_alloc_blocks
+                    if not allocated:
+                        # An early D handshake may never get a matching P request.
+                        self.reqs_need_send.pop(send_meta.transfer_id, None)
         for session in sessions:
             if session["errors"] and session["d_req_id"] not in err_reqs:
                 err_reqs.append(session["d_req_id"])
-                err_msg = session["errors"][0] if err_msg is None else err_msg
-
-        ok_reqs: list = []
-        for d_req_id, send_meta in ready_reqs:
-            if d_req_id in err_reqs:
-                continue
-            key = self._layerwise_session_key(send_meta.transfer_id, meta)
-            session = self._layerwise_sessions.get(key)
-            if session is None or session["errors"]:
-                err_reqs.append(d_req_id)
-                continue
-            try:
-                if not send_meta.need_send:
-                    self.resolve_need_send(
-                        send_meta,
-                        self.transfer_topo.handshake_target_ranks(
-                            meta.remote_tp_size
-                        ),
-                    )
-            except Exception as exc:
-                err_reqs.append(d_req_id)
-                err_msg = str(exc)
-                continue
-            send_meta.sending += 1
-            send_meta.sent += 1
-            send_meta.sending -= 1
-            if (
-                send_meta.sent == send_meta.need_send
-                and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
-            ):
-                self.finished_sending_reqs.add(send_meta.p_req_id)
-            self._layerwise_sessions.pop(key, None)
-            ok_reqs.append(d_req_id)
-
+                err_msg = err_msg or session["errors"][0]
+        ok_reqs = sorted(ready_reqs - set(err_reqs))
         response = LayerwiseXferResponse(
             status=core.MooncakeXferResponseStatus.FINISH,
             ok_reqs=ok_reqs or None,
@@ -1470,6 +1521,7 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                     # 不会等它；真正拥有的 rank 仍然发 RDMA。
                     self.reqs_need_send.pop(transfer_id, None)
                     self.finished_sending_reqs.add(p_req_id)
+                    self._cleanup_layerwise_transfer(transfer_id)
                     continue
                 send_meta = self.reqs_need_send[transfer_id]
                 send_meta.p_req_id = p_req_id
@@ -1481,6 +1533,7 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                 if self.layerwise_enabled:
                     with self._layerwise_lock:
                         self._layerwise_final_blocks[transfer_id] = block_ids
+                    self._finish_layerwise_send(send_meta)
             else:
                 # 来自 update_state_after_alloc，还没走到 request_finished。
                 if transfer_id not in self.reqs_need_send:
@@ -1491,9 +1544,38 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                         ready=asyncio.Event(),
                     )
         for transfer_id in metadata.reqs_not_processed:
-            send_meta = self.reqs_need_send.pop(transfer_id, None)
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if not self.layerwise_enabled:
+                self.reqs_need_send.pop(transfer_id, None)
+                self._cleanup_layerwise_transfer(transfer_id)
+                continue
+            with self._layerwise_lock:
+                alloc = self._layerwise_alloc_blocks.get(transfer_id)
+                sessions = [
+                    session for session in self._layerwise_sessions.values()
+                    if session["send_meta"].transfer_id == transfer_id
+                ]
             if send_meta is not None:
-                assert not send_meta.ready.is_set()
+                send_meta.cancelled = True
+                # Cancellation owns the sole completion ACK after draining.
+                send_meta.expire_time = float("inf")
+                send_meta.ready.set()
+            await self._close_layerwise_sessions(sessions)
+            req_id = (send_meta.p_req_id if send_meta is not None else "") or (
+                alloc[2] if alloc else ""
+            )
+            self.reqs_need_send.pop(transfer_id, None)
+            self._cleanup_layerwise_transfer(transfer_id)
+            if req_id:
+                # The scheduler pins cancelled producer blocks until this ACK.
+                self.finished_sending_reqs.add(req_id)
+
+    async def fetch_finished_sending_reqs(self):
+        tracked = set(self.reqs_need_send)
+        finished = await super().fetch_finished_sending_reqs()
+        for transfer_id in tracked - self.reqs_need_send.keys():
+            self._cleanup_layerwise_transfer(transfer_id)
+        return finished
 
     # ------------------------------------------------------------- Bootstrap
 
@@ -1603,14 +1685,26 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                     tp_rank * remote_pcp_size + sender_rank
                     for tp_rank in remote_tp_ranks
                 ]
-                _dispatch_receive(
-                    self,
-                    remote_engine_id,
-                    group,
-                    virtual_ranks,
-                    remote_pcp_size,
-                    remote_rotate,
-                )
+                try:
+                    _dispatch_receive(
+                        self,
+                        remote_engine_id,
+                        group,
+                        virtual_ranks,
+                        remote_pcp_size,
+                        remote_rotate,
+                    )
+                except Exception as exc:
+                    # 前面的组已经派发，Prefill 可能正在写它们的块。失败只能
+                    # 作用在这一组上，不能把在途的请求一起结掉。
+                    logger.exception(
+                        "Mooncake layerwise dispatch failed for engine %s pcp "
+                        "sender rank %s reqs %s",
+                        remote_engine_id,
+                        sender_rank,
+                        sorted(group),
+                    )
+                    self._fail_layerwise_bootstrap(group, str(exc))
             return
         if remote_pcp_size > 1:
             virtual_ranks = [
@@ -1628,6 +1722,116 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
         )
 
     # ---------------------------------------------------------------- Decode
+
+    async def receive_kv_from_single_worker(self, worker_addr, pull_metas):
+        scoped = SourcePullMetas(pull_metas, worker_addr)
+        try:
+            await super().receive_kv_from_single_worker(worker_addr, scoped)
+        finally:
+            # A dropped socket is not proof that the peer stopped writing.
+            # Wake readers with an error, but keep the destination lease pinned.
+            unfinished = set(scoped) - scoped.completed
+            if unfinished and _layerwise_decode_scheme_enabled():
+                logger.error(
+                    "Mooncake source %s closed before completion for %s; "
+                    "retaining destination blocks until worker teardown",
+                    worker_addr, sorted(unfinished),
+                )
+                for req_id in unfinished:
+                    self._note_failed_layerwise_pull(scoped[req_id])
+
+    async def retire_layerwise_receives(self, req_ids):
+        with self._layerwise_recv_cv:
+            for req_id in set(req_ids) & self._layerwise_recv_lifetimes:
+                if req_id in self._layerwise_active_pulls:
+                    self._layerwise_retired_recvs.add(req_id)
+                else:
+                    self._layerwise_recv_lifetimes.discard(req_id)
+                    self._layerwise_failed_recvs.pop(req_id, None)
+                    self._layerwise_failed_after_release.discard(req_id)
+                    self._layerwise_drained_recvs.add(req_id)
+
+    async def collect_layerwise_receive_results(self, finished_req_ids):
+        """Collect readiness and retirement ACKs atomically on the receive loop.
+
+        finished_recving may precede the last RDMA write. finished_sending on D
+        is emitted only after retirement AND all sources have stopped writing.
+        Each worker emits at most one event on each channel for a request, so
+        Core's TP/PP completion aggregation can keep its native counters.
+        """
+        await self.retire_layerwise_receives(finished_req_ids)
+        drained = self._layerwise_drained_recvs
+        ready = self.finished_recving_reqs
+        self._layerwise_drained_recvs = set()
+        self.finished_recving_reqs = set()
+        return drained or None, ready or None
+
+    def _fail_layerwise_bootstrap(self, pull_metas, message):
+        # 内核的 handle_new_engine_id 可能已经把同一批请求结掉了。重复跑一遍
+        # 失败流程会让 finished-recving 和失败块各上报两次。
+        pending = {
+            req_id: pull
+            for req_id, pull in pull_metas.items()
+            if not getattr(pull, _LAYERWISE_FAILED_ATTR, False)
+        }
+        if not pending:
+            return
+        # No source has been dispatched, so account for one failed operation.
+        for pull in pending.values():
+            pull.pull_tasks_count = 1
+        self.process_pulling_result(
+            LayerwiseXferResponse(
+                status=core.MooncakeXferResponseStatus.FINISH,
+                err_reqs=list(pending),
+                err_msg=message,
+            ),
+            pending,
+        )
+
+    def _fail_pull_metas(self, pull_metas, err_msg):
+        """A native socket failure is not a peer drain acknowledgement."""
+        if not _layerwise_decode_scheme_enabled():
+            return super()._fail_pull_metas(pull_metas, err_msg)
+        if isinstance(pull_metas, SourcePullMetas):
+            for req_id in set(pull_metas) - pull_metas.completed:
+                self._note_failed_layerwise_pull(pull_metas[req_id])
+            return
+        # Bootstrap failed before any source could start writing.
+        self._fail_layerwise_bootstrap(pull_metas, err_msg)
+
+    def _handle_failed_recv(self, pull_metas, req_ids, reason):
+        """Support Core versions with a direct receive-failure callback."""
+        if not _layerwise_decode_scheme_enabled():
+            return super()._handle_failed_recv(pull_metas, req_ids, reason)
+        if isinstance(pull_metas, SourcePullMetas):
+            for req_id in set(req_ids) - pull_metas.completed:
+                if req_id in pull_metas:
+                    self._note_failed_layerwise_pull(pull_metas[req_id])
+            return
+        self._fail_layerwise_bootstrap(
+            {req_id: pull_metas[req_id] for req_id in req_ids if req_id in pull_metas},
+            reason,
+        )
+
+    async def handle_new_engine_id(self, remote_engine_id, pull_metas):
+        try:
+            await super().handle_new_engine_id(remote_engine_id, pull_metas)
+            if remote_engine_id in self._remote_agents:
+                return
+            message = f"Mooncake bootstrap did not find engine {remote_engine_id}"
+        except Exception as exc:
+            message = str(exc)
+        self._fail_layerwise_bootstrap(pull_metas, message)
+
+    async def _start_load_kv(self, reqs_to_recv):
+        for engine_id, pull_metas in reqs_to_recv.items():
+            if engine_id not in self._remote_agents:
+                asyncio.create_task(self.handle_new_engine_id(engine_id, pull_metas))
+            else:
+                try:
+                    self.receive_kv(engine_id, pull_metas)
+                except Exception as exc:
+                    self._fail_layerwise_bootstrap(pull_metas, str(exc))
 
     def _note_layerwise_decode_progress(self, response, pull_metas) -> None:
         """记录已到达的层，剩下的层少到能塞进一个 step 就放行。"""
@@ -1657,14 +1861,29 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
         with cv:
             for pull_meta in targets:
                 req_id = pull_meta.d_req_id
-                if req_id in self._layerwise_recv_complete:
+                if (
+                    not any(pull_meta.local_block_ids)
+                    or req_id in self._layerwise_failed_recvs
+                    or req_id in self._layerwise_retired_recvs
+                ):
+                    continue
+                required = self._layerwise_recv_required.get(
+                    req_id, max(1, pull_meta.pull_tasks_count)
+                )
+                source = getattr(pull_metas, "source", None)
+                if source is None and required > 1:
+                    # Progress without a source cannot prove a shard quorum.
                     continue
                 got = self._layerwise_recv.setdefault(req_id, set())
-                got.update(int(layer) for layer in layers)
+                sources = self._layerwise_recv_sources.setdefault(req_id, {})
                 times = self._layerwise_recv_time.setdefault(req_id, {})
                 now = time.monotonic()
                 for layer in layers:
-                    times.setdefault(int(layer), now)
+                    index = int(layer)
+                    sources.setdefault(index, set()).add(source)
+                    if len(sources[index]) >= required:
+                        got.add(index)
+                        times.setdefault(index, now)
                 if not expected or req_id in self._layerwise_decode_released:
                     continue
                 remaining = len(expected - got)
@@ -1699,12 +1918,37 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             return True
         with cv:
             already = d_req_id in self._layerwise_decode_released
-            self._layerwise_recv_complete.add(d_req_id)
             self._layerwise_decode_released.discard(d_req_id)
             self._layerwise_recv.pop(d_req_id, None)
             self._layerwise_recv_time.pop(d_req_id, None)
+            self._layerwise_recv_sources.pop(d_req_id, None)
+            self._layerwise_recv_required.pop(d_req_id, None)
+            self._layerwise_active_pulls.pop(d_req_id, None)
+            retired = d_req_id in self._layerwise_retired_recvs
+            if retired:
+                self._layerwise_retired_recvs.discard(d_req_id)
+                self._layerwise_recv_lifetimes.discard(d_req_id)
+                self._layerwise_failed_recvs.pop(d_req_id, None)
+                self._layerwise_failed_after_release.discard(d_req_id)
+                self._layerwise_drained_recvs.add(d_req_id)
             cv.notify_all()
+            # Emit receive-ready once even if already retired: other TP/PP
+            # workers may have reported it before cancellation. The scheduler
+            # filters it while the separate drain ACK completes aggregation.
             return not already
+
+    def _note_failed_layerwise_pull(self, pull_meta):
+        if not any(pull_meta.local_block_ids):
+            return
+        with self._layerwise_recv_cv:
+            self._layerwise_failed_recvs.setdefault(pull_meta.d_req_id, set()).update(
+                int(block_id)
+                for group in pull_meta.local_block_ids or ()
+                for block_id in group
+            )
+            if pull_meta.d_req_id in self._layerwise_decode_released:
+                self._layerwise_failed_after_release.add(pull_meta.d_req_id)
+            self._layerwise_recv_cv.notify_all()
 
     def _record_failed_pulls(self, response, pull_metas) -> None:
         """把 err_reqs 的拉取计数减掉，并记下失败的块。
@@ -1733,8 +1977,23 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             if pull_meta is None:
                 continue
             pull_meta.pull_tasks_count -= 1
-            for group in getattr(pull_meta, "local_block_ids", None) or []:
-                blocks.update(int(block_id) for block_id in group)
+            # 这一笔已经结过账：握手兜底不要再跑一遍失败流程。
+            setattr(pull_meta, _LAYERWISE_FAILED_ATTR, True)
+            failed = {
+                int(block_id)
+                for group in getattr(pull_meta, "local_block_ids", None) or []
+                for block_id in group
+            }
+            if not failed:
+                # Empty pulls only notify P to release its allocation. Their D
+                # request may already be gone, or running from a full cache hit.
+                continue
+            if _layerwise_decode_scheme_enabled():
+                self._note_failed_layerwise_pull(pull_meta)
+                if pull_meta.pull_tasks_count <= 0:
+                    blocks.update(self._layerwise_failed_recvs[pull_meta.d_req_id])
+            else:
+                blocks.update(failed)
             if pull_meta.pull_tasks_count <= 0 and self._layerwise_decode_take_finish(
                 pull_meta.d_req_id
             ):
@@ -1747,6 +2006,38 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
         return set(blocks or ())
 
     def process_pulling_result(self, response, pull_metas) -> None:
+        if isinstance(pull_metas, SourcePullMetas):
+            # Native bulk CONTINUE may complete part of a batch. Ignore any
+            # later duplicate completion from this source without double count.
+            response = LayerwiseXferResponse(
+                status=response.status,
+                ok_reqs=[r for r in response.ok_reqs or () if r not in pull_metas.completed],
+                err_reqs=[r for r in response.err_reqs or () if r not in pull_metas.completed],
+                err_msg=response.err_msg,
+                ready_layers=getattr(response, "ready_layers", None),
+                ready_reqs=getattr(response, "ready_reqs", None),
+            )
+            pull_metas.completed.update(response.ok_reqs or ())
+            pull_metas.completed.update(response.err_reqs or ())
+        notifications = {
+            req_id
+            for req_id in set(response.ok_reqs or ()) | set(response.err_reqs or ())
+            if req_id in pull_metas and not any(pull_metas[req_id].local_block_ids)
+        }
+        if notifications:
+            for req_id in notifications:
+                pull = pull_metas[req_id]
+                pull.pull_tasks_count = max(0, pull.pull_tasks_count - 1)
+                if req_id in (response.err_reqs or ()):
+                    setattr(pull, _LAYERWISE_FAILED_ATTR, True)
+            response = LayerwiseXferResponse(
+                status=response.status,
+                ok_reqs=[r for r in response.ok_reqs or () if r not in notifications],
+                err_reqs=[r for r in response.err_reqs or () if r not in notifications],
+                err_msg=response.err_msg,
+                ready_layers=getattr(response, "ready_layers", None),
+                ready_reqs=getattr(response, "ready_reqs", None),
+            )
         # 逐层放行只在 Decode 侧开关打开时生效。成功的 ok_reqs 计数与 Core
         # 一致；err_reqs 在两条路径上都会结掉，避免校验失败挂到超时。
         if not _layerwise_decode_scheme_enabled():
@@ -1765,6 +2056,9 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             pull_meta = pull_metas[req_id]
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0:
+                self._load_error_blocks.update(
+                    self._layerwise_failed_recvs.get(pull_meta.d_req_id, ())
+                )
                 # 提前放行过的请求不再重复回报一次完成。
                 if self._layerwise_decode_take_finish(pull_meta.d_req_id):
                     self.finished_recving_reqs.add(pull_meta.d_req_id)
@@ -1772,26 +2066,39 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
         self._record_failed_pulls(response, pull_metas)
 
-    def wait_for_layer_load(self, layer_name: str) -> None:
-        """这一层到达之前阻塞；只有提前放行的请求才需要等。"""
-        if not _layerwise_decode_scheme_enabled() or not self.is_kv_consumer:
-            return
+    def _layerwise_wait_targets(self, index: int) -> set[int]:
+        """这一层，外加下一层。
+
+        原生钩子在本层 attention 里等待，而同一层的 indexer 在它之前就读过
+        缓存了。多等一层，下一层的 indexer 读到的就一定是已经到达的 KV。
+        """
+        following = next(
+            (value for value in self._layerwise_wait_order if value > index), None
+        )
+        return {index} if following is None else {index, following}
+
+    def _wait_layerwise_indices(self, indices: set[int]) -> None:
+        """这些层都到齐之前阻塞；只有提前放行的请求才需要等。"""
         cv = getattr(self, "_layerwise_recv_cv", None)
-        if cv is None:
-            return
-        try:
-            index = extract_layer_index(layer_name)
-        except Exception:
+        if cv is None or not indices:
             return
         timeout = float(envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT or 300)
         deadline = time.monotonic() + timeout
         with cv:
             while True:
+                failed = set(self._layerwise_failed_after_release)
+                if self._layerwise_forward_req_ids is not None:
+                    failed &= self._layerwise_forward_req_ids
+                if failed:
+                    raise RuntimeError(f"Mooncake KV receive failed for {sorted(failed)}")
                 pending = [
                     req_id
                     for req_id in self._layerwise_decode_released
-                    if req_id not in self._layerwise_recv_complete
-                    and index not in self._layerwise_recv.get(req_id, set())
+                    if (
+                        self._layerwise_forward_req_ids is None
+                        or req_id in self._layerwise_forward_req_ids
+                    )
+                    and not indices <= self._layerwise_recv.get(req_id, set())
                 ]
                 if not pending:
                     return
@@ -1799,9 +2106,30 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
                 if remaining <= 0:
                     raise TimeoutError(
                         "Mooncake layerwise decode timed out waiting for "
-                        f"layer {index}, reqs={pending}"
+                        f"layers {sorted(indices)}, reqs={pending}"
                     )
                 cv.wait(timeout=remaining)
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        """原生逐层钩子：这一层和下一层到达之前阻塞。"""
+        if not _layerwise_decode_scheme_enabled() or not self.is_kv_consumer:
+            return
+        try:
+            index = extract_layer_index(layer_name)
+        except Exception:
+            return
+        self._wait_layerwise_indices(self._layerwise_wait_targets(index))
+
+    def wait_for_first_layer_load(self) -> None:
+        """forward 之前补等最小层号。
+
+        它的 indexer 在第一个原生等待点之前就读缓存，没有更早的钩子可用。
+        放行条件只允许尾层在传，所以这一层通常已经到了。
+        """
+        if not _layerwise_decode_scheme_enabled() or not self.is_kv_consumer:
+            return
+        if self._layerwise_wait_order:
+            self._wait_layerwise_indices({self._layerwise_wait_order[0]})
 
     def layerwise_decode_blocks_graph(self, req_ids) -> bool:
         """这一步是否还有请求在等逐层 KV。"""
@@ -1812,10 +2140,7 @@ class LayerwiseWorker(core.MooncakeConnectorWorker):
             return False
         with cv:
             for req_id in req_ids:
-                if (
-                    req_id in self._layerwise_decode_released
-                    and req_id not in self._layerwise_recv_complete
-                ):
+                if req_id in self._layerwise_decode_released:
                     return True
         return False
 
@@ -1840,6 +2165,8 @@ def _dispatch_receive(
         selected_remote_pp[remote_tp_rank] = pp_ranks
         worker_addrs.extend(pp_to_addr[pp_rank] for pp_rank in pp_ranks)
     count = len(worker_addrs)
+    if not count:
+        raise RuntimeError(f"Mooncake engine {remote_engine_id} has no matching source")
     logger.debug(
         "Receiving layerwise Mooncake KV for engine %s from virtual TP ranks %s "
         "(pcp_size=%d, rotate=%s) and PP ranks %s",
@@ -1849,8 +2176,13 @@ def _dispatch_receive(
         remote_rotate,
         selected_remote_pp,
     )
-    for pull_meta in pull_metas.values():
-        pull_meta.pull_tasks_count = count
+    with worker._layerwise_recv_cv:
+        for pull_meta in pull_metas.values():
+            pull_meta.pull_tasks_count = count
+            if _layerwise_decode_scheme_enabled() and any(pull_meta.local_block_ids):
+                worker._layerwise_recv_required[pull_meta.d_req_id] = len(virtual_ranks)
+                worker._layerwise_active_pulls[pull_meta.d_req_id] = pull_meta
+                worker._layerwise_recv_lifetimes.add(pull_meta.d_req_id)
     for worker_addr in worker_addrs:
         asyncio.create_task(
             worker.receive_kv_from_single_worker(worker_addr, pull_metas)
@@ -1867,6 +2199,8 @@ class LayerwiseScheduler(core.MooncakeConnectorScheduler):
         )
         self.layerwise_enabled = mooncake_layerwise_enabled(vllm_config) and producer
         self._layerwise_alloc: dict[Any, tuple[Any, list[list[int]]]] = {}
+        self._layerwise_recv_requests: set[str] = set()
+        self._layerwise_retired_requests: set[str] = set()
         logger.info(
             "Mooncake layerwise KV check where=scheduler enabled=%s producer=%s "
             "extra=%s env=%r file=%s",
@@ -1879,7 +2213,10 @@ class LayerwiseScheduler(core.MooncakeConnectorScheduler):
 
     def _layerwise_alloc_groups(self, blocks):
         """读分配对象里的块表；拿不到就返回 None。"""
-        for name in ("get_block_ids_all_groups", "get_unhashed_block_ids_all_groups"):
+        for name in (
+            "get_block_ids", "get_block_ids_all_groups",
+            "get_unhashed_block_ids_all_groups",
+        ):
             getter = getattr(blocks, name, None)
             if getter is None:
                 continue
@@ -1893,6 +2230,16 @@ class LayerwiseScheduler(core.MooncakeConnectorScheduler):
         return None
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        params = request.kv_transfer_params or {}
+        if (
+            self.is_kv_consumer and _layerwise_decode_scheme_enabled()
+            and num_external_tokens > 0
+            and params.get("do_remote_prefill")
+            and all(key in params for key in (
+                "transfer_id", "remote_engine_id", "remote_bootstrap_addr",
+            ))
+        ):
+            self._layerwise_recv_requests.add(request.request_id)
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if not self.layerwise_enabled:
             return
@@ -1905,30 +2252,92 @@ class LayerwiseScheduler(core.MooncakeConnectorScheduler):
         if groups:
             self._layerwise_alloc[request.request_id] = (
                 request,
-                self.get_sw_clipped_blocks(groups),
+                groups,
             )
+
+    def request_finished(self, request, block_ids):
+        allocated = self._layerwise_alloc.pop(request.request_id, None)
+        receiving = request.request_id in self._layerwise_recv_requests
+        self._layerwise_recv_requests.discard(request.request_id)
+        delay, params = super().request_finished(request, block_ids)
+        if receiving:
+            self._layerwise_retired_requests.add(request.request_id)
+        if receiving or (
+            any(block_ids) and self.layerwise_enabled and allocated is not None
+        ):
+            # P cancellation and D cancellation after early release must retain
+            # their blocks until the worker drains all outstanding RDMA.
+            return True, params
+        return delay, params
+
+    def update_connector_output(self, connector_output):
+        if not (self.is_kv_consumer and _layerwise_decode_scheme_enabled()):
+            return
+        # A ready report can be queued before cancellation reaches the worker.
+        # Core frees finished requests on either channel; only a drain ACK may
+        # reach that branch. Filter ready first, including when both quorum ACKs
+        # arrive in the same output, then reclaim scheduler-side tracking.
+        if connector_output.finished_recving:
+            connector_output.finished_recving = (
+                set(connector_output.finished_recving)
+                - self._layerwise_retired_requests
+            ) or None
+        self._layerwise_retired_requests.difference_update(
+            connector_output.finished_sending or ()
+        )
 
     def build_connector_meta(self, scheduler_output):
         base = super().build_connector_meta(scheduler_output)
+        scheduled = getattr(scheduler_output, "num_scheduled_tokens", {}) or {}
+        if self.is_kv_consumer and _layerwise_decode_scheme_enabled():
+            base.layerwise_active_req_ids = set(scheduled)
         if not self.layerwise_enabled:
             return base
+        computed = {}
+        for data in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
+            if data.req_id in self._layerwise_alloc:
+                request, _ = self._layerwise_alloc[data.req_id]
+                self._layerwise_alloc[data.req_id] = (
+                    request, [list(group) for group in data.block_ids]
+                )
+                computed[data.req_id] = data.num_computed_tokens
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is not None:
+            for index, req_id in enumerate(cached.req_ids):
+                if req_id not in self._layerwise_alloc:
+                    continue
+                request, groups = self._layerwise_alloc[req_id]
+                new_groups = cached.new_block_ids[index]
+                if new_groups is not None:
+                    if req_id in cached.resumed_req_ids:
+                        groups = [list(group) for group in new_groups]
+                    else:
+                        groups = [list(group) for group in groups]
+                        for group, new in zip(groups, new_groups):
+                            group.extend(new)
+                self._layerwise_alloc[req_id] = (request, groups)
+                computed[req_id] = cached.num_computed_tokens[index]
         meta = LayerwiseConnectorMetadata()
         meta.reqs_to_recv = base.reqs_to_recv
         meta.reqs_to_send = base.reqs_to_send
         meta.reqs_not_processed = base.reqs_not_processed
         for req_id, (req, block_ids) in self._layerwise_alloc.items():
+            if req_id not in scheduled:
+                continue
             params = req.kv_transfer_params or {}
             transfer_id = params.get("transfer_id")
             if not transfer_id or not block_ids:
                 continue
-            meta.layerwise_alloc[req_id] = (str(transfer_id), block_ids)
+            meta.layerwise_alloc[req_id] = (
+                str(transfer_id), self.get_sw_clipped_blocks(block_ids)
+            )
             notify_url = str(params.get("layerwise_notify_url") or "")
             if notify_url:
                 meta.layerwise_notify[str(transfer_id)] = notify_url
             prompt_tokens = int(getattr(req, "num_prompt_tokens", 0) or 0)
-            if _alloc_covers_prompt(block_ids, self.block_size, prompt_tokens):
+            start = computed.get(req_id, int(getattr(req, "num_computed_tokens", 0)))
+            if prompt_tokens > 0 and start + scheduled[req_id] >= prompt_tokens:
                 meta.layerwise_blocks_final.add(str(transfer_id))
-        self._layerwise_alloc.clear()
         return meta
 
 
@@ -1970,6 +2379,40 @@ class MooncakeConnector(core.MooncakeConnector):
         worker = self.connector_worker
         if worker is not None and getattr(worker, "layerwise_enabled", False):
             worker._begin_layerwise_forward(connector_metadata)
+        if (
+            worker is not None and worker.is_kv_consumer
+            and _layerwise_decode_scheme_enabled()
+        ):
+            with worker._layerwise_recv_cv:
+                worker._layerwise_forward_req_ids = getattr(
+                    connector_metadata, "layerwise_active_req_ids", None
+                )
+                for pulls in connector_metadata.reqs_to_recv.values():
+                    for pull in pulls.values():
+                        if not any(pull.local_block_ids):
+                            continue
+                        worker._layerwise_active_pulls[pull.d_req_id] = pull
+                        worker._layerwise_recv_lifetimes.add(pull.d_req_id)
+            # 第一层的 indexer 在任何逐层等待点之前就读缓存。
+            worker.wait_for_first_layer_load()
+
+    def get_finished(self, finished_req_ids):
+        worker = self.connector_worker
+        if (
+            worker is not None and worker.is_kv_consumer
+            and _layerwise_decode_scheme_enabled()
+        ):
+            return asyncio.run_coroutine_threadsafe(
+                worker.collect_layerwise_receive_results(finished_req_ids),
+                worker.receiver_loop,
+            ).result()
+        return super().get_finished(finished_req_ids)
+
+    def update_connector_output(self, connector_output) -> None:
+        super().update_connector_output(connector_output)
+        scheduler = self.connector_scheduler
+        if scheduler is not None:
+            scheduler.update_connector_output(connector_output)
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs) -> None:
         """逐层开关关闭时是空操作，与 Core 一致。"""
@@ -2016,7 +2459,6 @@ __all__ = [
     "LayerwiseScheduler",
     "LayerwiseWorker",
     "MooncakeConnector",
-    "_alloc_covers_prompt",
     "_apply_alloc_to_layerwise_sessions",
     "_layerwise_decode_eager_wait",
     "_layerwise_decode_late_remaining",
