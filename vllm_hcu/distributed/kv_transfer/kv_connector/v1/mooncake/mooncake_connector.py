@@ -70,6 +70,14 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
+from .pcp_request_sender import (
+    PcpMooncakeBootstrapServer,
+    PcpRegisterWorkerPayload,
+    PcpSenderTopology,
+    parse_pcp_sender_topology,
+    pcp_sender_rank,
+)
+
 logger = init_logger(__name__)
 
 _CMPL_UUID_RE = re.compile(
@@ -1214,6 +1222,17 @@ class MooncakeConnectorWorker:
         self.pcp_size, self.pcp_rank = _pcp_kv_replica_coord(
             vllm_config.parallel_config
         )
+        self._pcp_request_sender = (
+            self.is_kv_producer
+            and self.pcp_size > 1
+            and henvs.VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER
+        )
+        self._remote_pcp_senders: dict[EngineId, PcpSenderTopology] = {}
+        if self._pcp_request_sender:
+            logger.info(
+                "Mooncake PCP request sender enabled: pcp_rank=%s pcp_size=%s tp_rank=%s",
+                self.pcp_rank, self.pcp_size, self.tp_rank,
+            )
         self.block_len_per_layer: list[int] = []
         self.kv_block_len_per_layer: list[int] = []
         self.registered_layer_names: list[str] = []
@@ -1270,7 +1289,12 @@ class MooncakeConnectorWorker:
             # Start bootstrap server on global rank 0.
             if should_launch_bootstrap_server(vllm_config):
                 _, port = get_mooncake_bootstrap_addr(vllm_config)
-                self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
+                bootstrap_cls = (
+                    PcpMooncakeBootstrapServer
+                    if self._pcp_request_sender
+                    else MooncakeBootstrapServer
+                )
+                self.bootstrap_server = bootstrap_cls("0.0.0.0", port)
                 self.bootstrap_server.start()
 
         if not self.is_kv_producer:
@@ -1386,6 +1410,14 @@ class MooncakeConnectorWorker:
             pp_rank=self.pp_rank,
             addr=worker_addr,
         )
+        if self._pcp_request_sender:
+            payload = PcpRegisterWorkerPayload(
+                **payload.model_dump(),
+                pcp_rank=self.pcp_rank,
+                pcp_size=self.pcp_size,
+                tp_size=self.tp_size,
+                pp_size=self.pp_size,
+            )
         while True:
             try:
                 async with httpx.AsyncClient() as client:
@@ -1478,6 +1510,14 @@ class MooncakeConnectorWorker:
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
+        if getattr(self, "_pcp_request_sender", False):
+            for transfer_id, _ in meta.req_blocks.values():
+                if not self._owns_pcp_send(transfer_id):
+                    await reject_metadata(
+                        f"Mooncake transfer {transfer_id} was routed to the wrong "
+                        f"PCP sender: rank={self.pcp_rank}, size={self.pcp_size}."
+                    )
+                    return
         if meta.remote_tp_size <= 0 or not 0 <= meta.remote_tp_rank < meta.remote_tp_size:
             await reject_metadata(
                 "Mooncake remote TP size/rank is invalid: "
@@ -2141,8 +2181,8 @@ class MooncakeConnectorWorker:
         # No need to launch server for D node.
         if self.is_kv_consumer:
             return
-        # Non-canonical PCP replicas do not listen or register externally.
-        if not self._is_canonical_pcp_kv_replica():
+        # Opted-in producers expose every replica, keeping TP/PP ranks intact.
+        if not self._listens_for_pcp_sends():
             logger.info(
                 "Mooncake PCP replica skip listen/register: pcp_rank=%s "
                 "pcp_size=%s (rank0 sends the KV replica)",
@@ -2350,19 +2390,40 @@ class MooncakeConnectorWorker:
         url = remote_bootstrap_addr + "/query"
         try:
             async with httpx.AsyncClient() as client:
-                response = await client.get(url)
+                deadline = time.perf_counter() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                while True:
+                    response = await client.get(url)
+                    if getattr(response, "status_code", 200) != 503:
+                        break
+                    # The opt-in server never publishes a partial PCP topology.
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(0.1, remaining))
                 response.raise_for_status()
                 data: dict = response.json()
+                snapshots = []
                 for _, dp_entry in data.items():
                     remote_engine_id = dp_entry["engine_id"]
-                    self._remote_agents[remote_engine_id] = {
+                    pcp_topology = parse_pcp_sender_topology(dp_entry)
+                    worker_addr = {
                         int(tp_rank): {
                             int(pp_rank): worker_addr
                             for pp_rank, worker_addr in tp_entry.items()
                         }
                         for tp_rank, tp_entry in dp_entry["worker_addr"].items()
                     }
-                    self._tp_size[remote_engine_id] = len(dp_entry["worker_addr"])
+                    snapshots.append((remote_engine_id, worker_addr, pcp_topology))
+                # Validate the entire response before caching any opted-in engine.
+                if not hasattr(self, "_remote_pcp_senders"):
+                    self._remote_pcp_senders = {}
+                for remote_engine_id, worker_addr, pcp_topology in snapshots:
+                    self._remote_agents[remote_engine_id] = worker_addr
+                    self._tp_size[remote_engine_id] = len(worker_addr)
+                    if pcp_topology is not None:
+                        self._remote_pcp_senders[remote_engine_id] = pcp_topology
+                    else:
+                        self._remote_pcp_senders.pop(remote_engine_id, None)
         except Exception as e:
             logger.error(
                 "Failed to connect to bootstrap server %s: %s",
@@ -2379,6 +2440,10 @@ class MooncakeConnectorWorker:
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
+        pcp_topology = getattr(self, "_remote_pcp_senders", {}).get(remote_engine_id)
+        if pcp_topology is not None:
+            self._receive_kv_from_pcp_senders(remote_engine_id, pull_metas, pcp_topology)
+            return
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
             self._tp_size[remote_engine_id]
         )
@@ -2407,6 +2472,39 @@ class MooncakeConnectorWorker:
             asyncio.create_task(
                 self.receive_kv_from_single_worker(worker_addr, pull_metas)
             )
+
+    def _receive_kv_from_pcp_senders(
+        self,
+        remote_engine_id: EngineId,
+        pull_metas: dict[ReqId, PullReqMeta],
+        topology: PcpSenderTopology,
+    ) -> None:
+        groups: dict[int, dict[ReqId, PullReqMeta]] = defaultdict(dict)
+        try:
+            tp_ranks = self.transfer_topo.handshake_target_ranks(topology.tp_size)
+            for req_id, pull_meta in pull_metas.items():
+                groups[pcp_sender_rank(pull_meta.transfer_id, topology.pcp_size)][req_id] = pull_meta
+        except Exception as exc:
+            # No source has been dispatched yet.
+            self._fail_pull_metas(pull_metas, str(exc))
+            return
+        for sender_rank, group in groups.items():
+            try:
+                addresses = topology.select_worker_addrs(
+                    sender_rank, tp_ranks, self.pp_rank, self.pp_size
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                # Earlier groups may already be writing. Only fail this group.
+                self._fail_pull_metas(group, str(exc))
+                continue
+            for pull_meta in group.values():
+                pull_meta.pull_tasks_count = len(addresses)
+            logger.debug(
+                "Mooncake requests %s use PCP sender %s for engine %s, sources=%s",
+                list(group), sender_rank, remote_engine_id, addresses,
+            )
+            for address in addresses:
+                asyncio.create_task(self.receive_kv_from_single_worker(address, group))
 
     async def handle_new_engine_id(
         self,
@@ -2481,6 +2579,28 @@ class MooncakeConnectorWorker:
             getattr(self, "pcp_rank", 0)
         ) == 0
 
+    def _listens_for_pcp_sends(self) -> bool:
+        return getattr(self, "_pcp_request_sender", False) or self._is_canonical_pcp_kv_replica()
+
+    def _owns_pcp_send(self, transfer_id: str) -> bool:
+        if getattr(self, "_pcp_request_sender", False):
+            return pcp_sender_rank(transfer_id, self.pcp_size) == self.pcp_rank
+        return self._is_canonical_pcp_kv_replica()
+
+    async def _record_pcp_request_sends(self, metadata: MooncakeConnectorMetadata) -> None:
+        owned = MooncakeConnectorMetadata()
+        skipped = MooncakeConnectorMetadata()
+        for req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
+            target = owned if self._owns_pcp_send(transfer_id) else skipped
+            target.reqs_to_send[req_id] = (transfer_id, block_ids)
+        for transfer_id in metadata.reqs_not_processed:
+            target = owned if self._owns_pcp_send(transfer_id) else skipped
+            target.reqs_not_processed.add(transfer_id)
+        await self.record_send_reqs(owned)
+        # These are complete local replicas. The existing all-worker completion
+        # quorum still waits for every selected TP/PP sender before freeing KV.
+        await self._complete_noncanonical_pcp_sends(skipped)
+
     async def _complete_noncanonical_pcp_sends(
         self, metadata: MooncakeConnectorMetadata
     ) -> None:
@@ -2505,11 +2625,14 @@ class MooncakeConnectorWorker:
         if not self.is_kv_consumer and (
             metadata.reqs_to_send or metadata.reqs_not_processed
         ):
-            send_coro = (
-                self.record_send_reqs(metadata)
-                if self._is_canonical_pcp_kv_replica()
-                else self._complete_noncanonical_pcp_sends(metadata)
-            )
+            if getattr(self, "_pcp_request_sender", False):
+                send_coro = self._record_pcp_request_sends(metadata)
+            else:
+                send_coro = (
+                    self.record_send_reqs(metadata)
+                    if self._is_canonical_pcp_kv_replica()
+                    else self._complete_noncanonical_pcp_sends(metadata)
+                )
             asyncio.run_coroutine_threadsafe(send_coro, self.sender_loop)
 
     def _producer_cache_is_replicated(self) -> bool:
