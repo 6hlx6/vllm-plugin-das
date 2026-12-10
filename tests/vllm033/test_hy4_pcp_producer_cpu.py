@@ -305,6 +305,21 @@ def test_real_scheduler_enqueues_private_sampling_copy_and_rejects_duplicate(
     assert list(scheduler.waiting) == [req]
 
 
+def test_transfer_id_reserved_until_request_is_freed(producer_scheduler):
+    scheduler = producer_scheduler
+    first = request()
+    other = request()
+    other.request_id = "second-request"
+    scheduler.add_request(first)
+    with pytest.raises(ValueError, match="active transfer_id"):
+        scheduler.add_request(other)
+    assert list(scheduler.waiting) == [first]
+    assert other.request_id not in scheduler.requests
+    scheduler.finish_requests([first.request_id], RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(other)
+    assert list(scheduler.waiting) == [other]
+
+
 def test_actual_cache_plan_target_filter_keeps_alias_schema_unchanged():
     from hcu_vllm_das.models.hy4_standard.pcp_runner import target_attention_names
     from vllm.v1.kv_cache_interface import (

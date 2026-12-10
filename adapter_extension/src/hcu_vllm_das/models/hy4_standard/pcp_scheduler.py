@@ -63,6 +63,7 @@ class HYV4PCPProducerScheduler(Scheduler):
                 "HY4 producer requires its explicit synchronous scheduler owner"
             )
         self._standalone = vllm_config.kv_transfer_config is None
+        self._active_transfers = set()
         super().__init__(vllm_config, *args, **kwargs)
 
     def add_request(self, request):
@@ -80,6 +81,17 @@ class HYV4PCPProducerScheduler(Scheduler):
             raise ValueError(
                 "HY4 one-token producer does not accept active request/session updates"
             )
+        transfer_id = request.kv_transfer_params["transfer_id"]
+        if transfer_id in self._active_transfers:
+            raise ValueError("HY4 producer already has an active transfer_id")
         request.sampling_params = prepared
         request.kv_transfer_params = prepared.extra_args["kv_transfer_params"]
-        return super().add_request(request)
+        super().add_request(request)
+        self._active_transfers.add(transfer_id)
+
+    def _free_blocks(self, request):
+        # A finished prefill may still be waiting for the owner's send ACK.
+        # Keep its transfer ID reserved as long as Core retains the request.
+        super()._free_blocks(request)
+        if not self._standalone:
+            self._active_transfers.discard(request.kv_transfer_params["transfer_id"])
