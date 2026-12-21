@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from hcu_vllm_das import hy4_pcp_mooncake as owned
+from hcu_vllm_das.hy4_pcp_layerwise import LayerwiseSender, PrefillChunk
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as native
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import MooncakeKVConnectorStats
 from vllm.v1.worker.gpu import kv_connector as runner_kv
@@ -91,6 +92,64 @@ def lifecycle(monkeypatch):
 
 def schedule(data, *, sync=False):
     return NS(kv_connector_metadata=data, has_sync_kv_loads=sync, finished_req_ids=set())
+
+
+@pytest.mark.parametrize('sync', [False, True])
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize('abort', [False, True])
+def test_layerwise_begin_and_no_forward_retirement(lifecycle, monkeypatch, sync, defer, abort):
+    with lifecycle() as state:
+        worker, runner = state.worker, state.runner
+        sender = worker._layerwise = LayerwiseSender(
+            worker, 2, lambda tid: True, lambda: NS(synchronize=lambda: None), 60
+        )
+        sender.layers = frozenset({0, 1})
+        calls = []
+        begin = sender.begin
+
+        def track(data):
+            calls.append(data)
+            begin(data)
+
+        monkeypatch.setattr(sender, 'begin', track)
+        first = metadata()
+        first.prefill_chunks = (PrefillChunk('transfer', ((3,), (5,)), 1, 0, 1),)
+        runner.pre_forward(schedule(first, sync=sync))
+        assert calls == [first] and sender.active == first.prefill_chunks
+        sender.layer_done(0)
+        sender.layer_done(1)
+        runner.finish_forward()
+        output = runner.post_forward(set(), defer_finalize=defer)
+        assert not output.finished_sending
+        if defer:
+            assert state.connector._connector_metadata is first
+            runner.finalize_step()
+        state.settle()
+        assert not sender.active and state.connector._connector_metadata is None
+        assert calls == [first] and not state.calls
+        transfer = sender.transfers['transfer']
+        assert set(transfer.ready) == {0, 1} and transfer.final_id is None
+
+        final = metadata(completed=not abort, cancelled=abort)
+        final.prefill_chunks = ()
+        final.aborted_sends = {'transfer': 'request'} if abort else {}
+        output = runner.no_forward(schedule(final, sync=sync))
+        assert calls == [first, final] and not state.calls
+        if not abort:
+            assert transfer.final_id == 'request' and transfer.deadline < float('inf')
+            # Full D prefix hit. Only the release notification remains.
+            pull = NS(req_blocks={'d': ('transfer', [])})
+            asyncio.run_coroutine_threadsafe(
+                sender.send(pull, 'd', ()), worker.sender_loop
+            ).result(timeout=5)
+            empty = native.MooncakeConnectorMetadata()
+            empty.prefill_chunks = ()
+            output = runner.no_forward(schedule(empty, sync=sync))
+            assert calls == [first, final, empty]
+        assert output.kv_connector_output.finished_sending == {'request'}
+        assert not sender.transfers and not state.calls
+        assert state.connector._connector_metadata is None
+        assert state.connector._early_send_metadata is None
 
 
 @pytest.mark.parametrize('canonical', [True, False])

@@ -260,6 +260,43 @@ native builder call. `HCU_DISABLE_OPS=hy4_mooncake_grouping_reuse` restores the
 unmodified builder. Transfer regions, byte offsets and descriptor validation
 remain native.
 
+#### HY4 VL PCP16 layerwise Mooncake sends
+
+Use `MooncakeConnector` and set `kv_connector_module_path` to
+`hcu_vllm_das.hy4_pcp_mooncake` on both P and D. On **P only**, enable
+request routing and layerwise writes independently. Both default off.
+
+```bash
+export VLLM_HCU_MOONCAKE_PCP_REQUEST_SENDER=1
+export VLLM_HCU_MOONCAKE_LAYERWISE=1
+export VLLM_HCU_MOONCAKE_LAYERWISE_MAX_LAYERS=8
+```
+
+P's `kv_connector_extra_config` can override the environment with
+`"transfer_mode": "layerwise"` and `"layerwise_transfer_interval": 8`.
+Use `"transfer_mode": "request"` to disable it explicitly. The default
+interval is eight attention layers. One PCP owner sends all layers of a
+request, or PCP0 sends every request when routing is off. Each batch waits
+for MLA and indexer writes on the model stream. D still waits for the
+complete request. Overlap requires the proxy to start D's pull during prefill.
+A late pull drains the accumulated KV in batches of at most the configured
+layer count. The proxy must use a unique transfer ID for each active request.
+
+Use the same `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on both peers. P uses
+one deadline per pull across all chunks and checks it before each write.
+While a write drains, empty `CONTINUE` replies keep Core's receive loop alive.
+If the transfer engine cannot confirm completion, the producer retains the
+pages, withholds the reply and fails the worker on its next completion poll.
+Restart the failed producer before resuming traffic.
+
+This path requires the synchronous eager standard HY4 VL producer, TP1/PP1,
+uniform full-attention blocks, individually addressable layers and no layer
+split. Each indexer cache must match a backbone MLA module in the static
+forward context. DFly may share backbone KV views. Independent draft KV
+regions and duplicate backbone layer indices fail registration on P.
+Preemption raises an error before the next forward. Check the P log
+for `Mooncake layerwise enabled` and debug logs for `Layerwise sent transfer_id=`.
+
 HY4 W4A8 PCP16 prefills can opt into per-token INT8 DeepEP HT transport with
 `VLLM_HCU_USE_CUSTOM_OPS=1 HCU_VLLM_HY4_HT_INT8_DISPATCH=1` (default off).
 This quantizes source rows before dispatch; Core retains receive metadata,

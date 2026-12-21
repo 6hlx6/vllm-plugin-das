@@ -9,6 +9,7 @@ IDs. All workers still report completion, so Core's world-size aggregator
 retains KV until the real sender acknowledges.
 """
 import asyncio
+import time
 from functools import partial
 
 import httpx
@@ -20,7 +21,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
 )
 from vllm.distributed.parallel_state import get_pcp_group
 
-from .environment import mooncake_pcp_request_sender_enabled
+from .environment import mooncake_layerwise_interval, mooncake_pcp_request_sender_enabled
+from .hy4_pcp_layerwise import LayerwiseSender, UnconfirmedWrite, snapshot
 from .layer_split_config import layer_split_enabled
 from .models.hy4_standard.pd_policy import (
     classify_standard_hy4_role,
@@ -83,6 +85,27 @@ _BOOTSTRAP_QUERY_ATTEMPTS = 30
 _BOOTSTRAP_QUERY_RETRY_SECONDS = 1
 
 
+def _layerwise_interval(config):
+    transfer = config.kv_transfer_config
+    if transfer.kv_role != 'kv_producer':
+        return 0
+    extra = getattr(transfer, 'kv_connector_extra_config', {})
+    interval = mooncake_layerwise_interval(extra)
+    if not interval:
+        return 0
+    if (not is_standard_vl_target(config.model_config.hf_config)
+            or config.scheduler_config.async_scheduling or layer_split_enabled(config)):
+        raise ValueError('Layerwise requires synchronous standard HY4 VL P without layer split')
+    return interval
+
+
+def _record_event():
+    import torch
+    event = torch.cuda.Event()
+    event.record()
+    return event
+
+
 class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
     """Keep native leases/ACKs, replay the last real prompt token for DFly.
 
@@ -101,6 +124,16 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
             and vllm_config.kv_transfer_config.kv_role == 'kv_producer'
         )
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._layerwise_interval = _layerwise_interval(vllm_config)
+        if self._layerwise_interval:
+            self._prefills = {}
+            self._aborted_sends = {}
+            for group in kv_cache_config.transfer_groups:
+                spec = group.kv_cache_spec
+                specs = getattr(spec, 'kv_cache_specs', {'': spec}).values()
+                if any(not isinstance(s, native.FullAttentionSpec)
+                       or s.block_size != self.block_size for s in specs):
+                    raise ValueError('Layerwise needs full attention with uniform block size')
         if ((self._standard_dfly_replay or self._standard_dfly_sender)
                 and (self._has_mamba or self._bounded_replay)):
             raise ValueError('Standard VL DFly PD requires full attention KV without bounded replay')
@@ -110,8 +143,44 @@ class HY4PCPMooncakeScheduler(native.MooncakeConnectorScheduler):
             return committed_remote_prompt_tokens(num_prompt_tokens)
         return super()._get_remote_prefill_token_count(num_prompt_tokens)
 
+    def build_connector_meta(self, scheduler_output):
+        if not self._layerwise_interval:
+            return super().build_connector_meta(scheduler_output)
+        if scheduler_output.preempted_req_ids:
+            raise RuntimeError('Layerwise cannot reuse preempted KV blocks')
+        for req_id, (request, blocks) in self._reqs_need_send.items():
+            if not blocks:
+                self._prefills[req_id] = request
+        meta = super().build_connector_meta(scheduler_output)
+        meta.aborted_sends, self._aborted_sends = self._aborted_sends, {}
+        chunks = []
+        for req_id, scheduled in scheduler_output.num_scheduled_tokens.items():
+            request = self._prefills.get(req_id)
+            if request is None:
+                continue
+            state = scheduler_output.kv_connector_block_state
+            blocks = state.get_block_ids(req_id) if state else None
+            if blocks is None:
+                raise RuntimeError('Layerwise requires scheduler KV block state')
+            committed = request.num_prompt_tokens
+            if self._standard_dfly_sender:
+                committed = committed_remote_prompt_tokens(committed)
+            chunks.append(snapshot(request, scheduled, self.get_sw_clipped_blocks(blocks),
+                                   self.block_size, committed))
+        meta.prefill_chunks = tuple(chunks)
+        return meta
+
     def request_finished(self, request, block_ids):
         result = super().request_finished(request, block_ids)
+        if self._layerwise_interval:
+            tracked = self._prefills.pop(request.request_id, None)
+            if tracked is not None and not result[0]:
+                # Core normally frees on abort. A submitted write may still
+                # read this request, so wait for all PCP workers to retire it.
+                tid = request.kv_transfer_params['transfer_id']
+                self._reqs_not_processed.add(tid)
+                self._aborted_sends[tid] = request.request_id
+                return True, None
         if self._standard_dfly_sender and self.is_kv_producer and result[0]:
             pending_request, groups = self._reqs_need_send[request.request_id]
             committed = committed_remote_prompt_tokens(request.num_prompt_tokens)
@@ -146,6 +215,8 @@ def _init_native(worker, config, engine_id, cache_config):
 
 
 class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
+    _layerwise = None
+
     async def _build_transfer_params(self, ready_reqs, agent_meta,
                                      local_regions, remote_regions):
         build = native.MooncakeConnectorWorker._build_transfer_params
@@ -222,6 +293,12 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                     group.world_size,
                 )
         self._remote_pcp_senders = {}
+        interval = _layerwise_interval(vllm_config)
+        if interval:
+            self._layerwise = LayerwiseSender(
+                self, interval, self._owns_transfer, _record_event,
+                native.envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+            )
         try:
             _init_native(self, vllm_config, engine_id, kv_cache_config)
             # Core marks every nonzero PCP producer as a dummy sender when
@@ -286,6 +363,61 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                                {'RegisterWorkerPayload': payload})
         return await register(self)
 
+    def _owns_transfer(self, transfer_id):
+        if not self._pcp_request_sender:
+            return self._canonical_pcp_sender
+        return pcp_sender_rank(transfer_id, self.pcp_size) == self.pcp_rank
+
+    async def fetch_finished_sending_reqs(self):
+        if self._layerwise is not None:
+            self._layerwise.expire()
+        return await super().fetch_finished_sending_reqs()
+
+    def register_kv_caches(self, kv_caches):
+        if self._layerwise is not None:
+            # Core keeps the first name for identical packed views. Register
+            # backbone pages before DFly aliases regardless of allocation order.
+            def is_auxiliary(name):
+                return not name.removeprefix('language_model.').startswith('model.layers.')
+
+            kv_caches = {name: kv_caches[name] for name in sorted(kv_caches, key=is_auxiliary)}
+        return super().register_kv_caches(kv_caches)
+
+    def _install_layer_hooks(self, handles):
+        sender = self._layerwise
+        if self.opaque_packed_storages or -1 in self.registered_group_indices:
+            raise ValueError('Layerwise requires independently addressable KV layers')
+        context = self.vllm_config.compilation_config.static_forward_context
+        layers = {}
+        indexers = []
+        for name, index in zip(self.registered_layer_names, self.registered_layer_indices,
+                               strict=True):
+            # All registered regions with one index share the MLA fence.
+            # Reject independent draft pages even if their index matches.
+            prefix = f'model.layers.{index}.self_attn.'
+            path = name.removeprefix('language_model.')
+            if path == prefix + 'indexer.k_cache':
+                indexers.append((index, name.removesuffix('indexer.k_cache') + 'attn'))
+            elif path == prefix + 'attn':
+                if index in layers:
+                    raise ValueError(f'Duplicate HY4 backbone MLA index {index}: {name}')
+                if not callable(getattr(context.get(name), 'register_forward_hook', None)):
+                    raise ValueError(f'Missing HY4 MLA module in static_forward_context: {name}')
+                layers[index] = name
+            else:
+                raise ValueError(f'Unsupported layerwise HY4 KV region: {name}')
+        if not layers or any(layers.get(i) != name for i, name in indexers):
+            raise ValueError('Layerwise requires a matching HY4 MLA module for each indexer')
+        sender.layers = frozenset(layers)
+        # HY4 runs the indexer before MLA. Hook the module completion for both
+        # direct and custom-op execution, including paths bypassing save_kv_layer.
+        for index, name in layers.items():
+            handles.append(context[name].register_forward_hook(
+                lambda module, args, output, layer=index: sender.layer_done(layer)
+            ))
+        native.logger.info('Mooncake layerwise enabled: pcp_rank=%d layers=%d interval=%d',
+                           self.pcp_rank, len(layers), sender.interval)
+
     async def _mooncake_sender_listener(self, ready_event):
         if not (
             self._canonical_pcp_sender
@@ -308,9 +440,14 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
 
         listen = bind_native(native.MooncakeConnectorWorker._mooncake_sender_listener,
                              {'asyncio': _SenderListenerAsyncio(gather_dispatchers)})
+        handles = []
         try:
+            if self._layerwise is not None:
+                self._install_layer_hooks(handles)
             return await listen(self, ready_event)
         finally:
+            for handle in handles:
+                handle.remove()
             # Also cover errors/cancellation before Core reaches its gather.
             await self._cancel_native_send_tasks()
 
@@ -343,11 +480,13 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
             raise RuntimeError('HY4 producer ready-send listener is not initialized')
         # A pending prompt must not occupy a finite sender dispatcher: it can
         # otherwise hide a later ready prompt whose KV blocks P needs to free.
-        task = asyncio.create_task(self._send_when_ready(identity, sock, meta))
+        deadline = (time.monotonic() + self._layerwise.timeout
+                    if self._layerwise is not None else None)
+        task = asyncio.create_task(self._send_when_ready(identity, sock, meta, deadline))
         self._native_send_tasks.add(task)
         task.add_done_callback(self._native_send_tasks.discard)
 
-    async def _send_when_ready(self, identity, sock, meta):
+    async def _send_when_ready(self, identity, sock, meta, deadline=None):
         held = False
         waiters = set()
 
@@ -364,8 +503,6 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                 held = True
             return done, pending
 
-        send = bind_native(native.MooncakeConnectorWorker.send_kv_to_decode,
-                           {'asyncio': _ReadySendAsyncio(wait_ready)})
         try:
             if getattr(self, '_pcp_request_sender', False):
                 for transfer_id, _ in getattr(meta, 'req_blocks', {}).values():
@@ -373,9 +510,13 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
                         raise ValueError(
                             'Mooncake transfer was routed to the wrong PCP sender'
                         )
+            if self._layerwise is not None:
+                return await self._send_layerwise(identity, sock, meta, deadline)
             # Keep Core's validation, partial responses, timeout and ACK logic.
             # Bound ready work by the original task count; the native thread
             # pool still bounds actual transfers by num_sender_workers.
+            send = bind_native(native.MooncakeConnectorWorker.send_kv_to_decode,
+                               {'asyncio': _ReadySendAsyncio(wait_ready)})
             await send(self, identity, sock, meta)
         except Exception as error:  # noqa: BLE001 - match Core's wire-error boundary
             native.logger.error('Error processing HY4 Mooncake xfer request: %s', error)
@@ -391,6 +532,73 @@ class HY4PCPMooncakeWorker(native.MooncakeConnectorWorker):
             for task in waiters:
                 task.cancel()
             await asyncio.gather(*waiters, return_exceptions=True)
+
+    async def _send_layerwise(self, identity, sock, meta, deadline):
+        status = native.MooncakeXferResponseStatus
+
+        async def reply(**kwargs):
+            response = native.MooncakeXferResponse(**kwargs)
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+
+        if (meta.remote_tp_size, meta.remote_tp_rank, meta.remote_pp_size) != (1, 0, 1):
+            raise ValueError('Layerwise requires a TP1/PP1 decoder')
+        if meta.layout_id and not meta.kv_caches_base_addr:
+            stored = self._lookup_peer_layout(meta)
+            if stored is None:
+                return await reply(status=status.LAYOUT_MISS)
+            local, remote = stored
+        else:
+            # Core normally merges adjacent layers into a single descriptor.
+            # Such a descriptor could read KV from a later, unfinished layer.
+            prepare = bind_native(native.MooncakeConnectorWorker._prepare_transfer_regions, {
+                '_coalesce_contiguous_transfer_regions': lambda a, b, **kw: (a, b),
+            })
+            local, remote, error = prepare(self, meta)
+            if error:
+                raise ValueError(error)
+        # Replicated MLA bypasses Core's heterogeneous head checks. TP1
+        # still needs equal per-layer lengths before a partial write.
+        error = native._validate_asymmetric_region_lengths(
+            local, remote, self.tp_size, meta.remote_tp_size,
+            producer_cache_replicated=False,
+        )
+        if error:
+            raise ValueError(error)
+        if {region.layer_index for region in local} != self._layerwise.layers:
+            raise ValueError('Layerwise missing aligned KV layers')
+        regions = tuple(zip(local, remote))
+        tasks = {
+            asyncio.create_task(self._layerwise.send(meta, req_id, regions, deadline)): req_id
+            for req_id in meta.req_blocks
+        }
+        try:
+            while tasks:
+                # Core resets its receive timer on CONTINUE. Keep D waiting
+                # while a submitted write drains, without completing any ID.
+                done, _ = await asyncio.wait(tasks, timeout=30,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                ok, failed, reason = [], [], None
+                for task in done:
+                    req_id = tasks.pop(task)
+                    error = task.exception()
+                    if isinstance(error, UnconfirmedWrite):
+                        # Even an error ACK would let D reuse its destination.
+                        # The next model-thread poll raises the sticky failure.
+                        native.logger.error('%s', error)
+                        return
+                    if error is None:
+                        ok.append(req_id)
+                    else:
+                        failed.append(req_id)
+                        reason = str(error) or type(error).__name__
+                        native.logger.error('Layerwise send failed for %s: %s', req_id, reason)
+                await reply(status=status.CONTINUE if tasks else status.FINISH,
+                            ok_reqs=ok or None, err_reqs=failed or None,
+                            err_msg=reason, layout_id=meta.layout_id)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _fail_pull_metas(self, pull_metas, message):
         # Core marks failures, queues HMA request errors or invalid blocks,
@@ -659,10 +867,20 @@ class MooncakeConnector(native.MooncakeConnector):
         if worker is not None and worker.is_kv_producer and not worker.is_kv_consumer:
             # MRV2 defers async start_load_kv until post_forward. On P this
             # would hold the previous completed requests' ready notifications
-            # behind another long prefill. Submit those notifications at bind;
-            # the native worker still owns transfer, ACK and block lifetime.
-            worker.start_load_kv(connector_metadata)
+            # behind another long prefill. Publish them and any current
+            # layerwise block snapshots before the first attention call.
+            sender = getattr(worker, '_layerwise', None)
+            if sender is None:
+                worker.start_load_kv(connector_metadata)
+            else:
+                sender.begin(connector_metadata)
             self._early_send_metadata = connector_metadata
+
+    def wait_for_save(self):
+        sender = getattr(self.connector_worker, '_layerwise', None)
+        if sender is not None:
+            sender.finish()
+        return super().wait_for_save()
 
     def start_load_kv(self, forward_context, **kwargs):
         metadata = self._connector_metadata

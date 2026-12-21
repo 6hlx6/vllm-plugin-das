@@ -2,6 +2,7 @@
 """Exercise Core's actual sender queue/readiness/ACK flow on CPU."""
 
 import asyncio
+from collections import OrderedDict
 from types import SimpleNamespace as NS
 
 import pytest
@@ -116,6 +117,88 @@ def envelope(obj, key, *, ready):
         block_lens=[],
         req_blocks={key: (key, [[1]])},
     )
+
+
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_layerwise_packed_regions_and_final_reply(fail_write):
+    from hcu_vllm_das.hy4_pcp_layerwise import LayerwiseSender, PrefillChunk
+
+    async def replay():
+        obj = make_worker()
+        del obj._build_transfer_params, obj._lookup_peer_layout
+        obj._pcp_request_sender = True
+        obj.pcp_size = 16
+        obj.pcp_rank = owned.pcp_sender_rank("x", 16)
+        obj._sender_executor = None
+        obj._prepared_transfer_regions = {}
+        obj._layout_by_peer = OrderedDict()
+        obj._physical_blocks_per_logical_kv_block = 1
+        obj.kv_cache_config.transfer_groups = [NS(kv_cache_spec=None)]
+        obj.registered_layer_names = [
+            f"language_model.model.layers.{i}.self_attn.attn" for i in range(2)
+        ]
+        obj.registered_layer_indices = [0, 1]
+        obj.registered_group_indices = [0, 0]
+        obj.region_shared_groups = [(0,), (0,)]
+        obj.region_row_offsets = [0, 8]
+        obj.kv_caches_base_addr = [1000, 1008]
+        obj.block_len_per_layer = [16, 16]
+        obj.kv_block_len_per_layer = [8, 8]
+        obj._layerwise = sender = LayerwiseSender(
+            obj, 1, obj._owns_transfer, lambda: NS(synchronize=lambda: None), 2
+        )
+        hooks = {}
+        obj.vllm_config = NS(compilation_config=NS(static_forward_context={
+            name: NS(register_forward_hook=lambda hook, i=i: hooks.update({i: hook}))
+            for i, name in enumerate(obj.registered_layer_names)
+        }))
+        obj._install_layer_hooks([])
+        replies, writes = [], asyncio.Queue()
+
+        async def respond(parts):
+            replies.append(parts[1])
+
+        def write(session, src, dst, sizes):
+            obj.sender_loop.call_soon_threadsafe(writes.put_nowait, (src, dst, sizes))
+            return -1 if fail_write else 0
+
+        obj._send_blocks = write
+        meta = native.MooncakeXferMetadata(
+            remote_hostname="d", remote_port=1, remote_tp_rank=0, remote_tp_size=1,
+            req_blocks={"d": ("x", [[3]])}, layout_id=7,
+            kv_caches_base_addr=[2000, 2008], block_lens=[16, 16], kv_block_lens=[8, 8],
+            registered_layer_names=obj.registered_layer_names,
+            registered_layer_indices=[0, 1], registered_group_indices=[0, 0],
+            registered_row_offsets=[0, 8],
+        )
+        task = asyncio.create_task(obj._send_when_ready(b"d", NS(send_multipart=respond), meta))
+        data = native.MooncakeConnectorMetadata()
+        data.prefill_chunks = (PrefillChunk("x", ((2,),), 1, 0, 1),)
+        sender.begin(data)
+        hooks[0](None, (), None)
+        assert await asyncio.wait_for(writes.get(), 2) == ([1032], [2048], [8])
+        assert not replies and not obj.finished_sending_reqs
+        if fail_write:
+            await asyncio.wait_for(task, 2)
+            with pytest.raises(owned.UnconfirmedWrite):
+                await obj.fetch_finished_sending_reqs()
+            assert not replies and not obj.finished_sending_reqs
+            return
+        hooks[1](None, (), None)
+        sender.finish()
+        assert await asyncio.wait_for(writes.get(), 2) == ([1040], [2056], [8])
+        assert not replies
+        final = native.MooncakeConnectorMetadata()
+        final.prefill_chunks = ()
+        final.reqs_to_send["p"] = ("x", [[2]])
+        sender.begin(final)
+        await asyncio.wait_for(task, 2)
+        assert len(replies) == 1 and replies[0].layout_id == 7
+        assert replies[0].status == native.MooncakeXferResponseStatus.FINISH
+        assert replies[0].ok_reqs == ["d"] and obj.finished_sending_reqs == {"p"}
+        assert writes.empty() and obj._lookup_peer_layout(meta) is not None
+
+    asyncio.run(replay())
 
 
 def test_ready_transfer_progresses_when_all_native_dispatchers_wait_for_other_prompts():
